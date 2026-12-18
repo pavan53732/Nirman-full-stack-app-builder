@@ -363,7 +363,7 @@ A supported Android project can be built into an installable APK artifact, or an
 
 ### Objectives
 
-Implement the internal Android capability registry and profile identity used for AI-driven selection and composition. Record technology composition, toolchain locks, emulator profile matrices, fixtures, known exclusions, and evidence status for representative Java, Kotlin, Android Views, Jetpack Compose, Room/WorkManager offline, custom native-module, device-API, and mixed-architecture profiles. This milestone establishes profile-level support evidence; it does not claim universal production coverage.
+Implement the internal Android capability registry and profile identity used for AI-driven selection and composition. Record technology composition, toolchain locks, emulator profile matrices, fixtures, known exclusions, and evidence status for representative Java, Kotlin, Android Views, Jetpack Compose, Room/WorkManager offline, custom native-module, device-API, and mixed-architecture profiles. The record shapes this milestone needs are owned by technical architecture §89: the capability registry and composition identity, environment diagnostics, the emulator session identity, Android log, install and reload status, and the signing configuration record. This milestone establishes profile-level support evidence; it does not claim universal production coverage.
 
 ### Work items
 

@@ -218,7 +218,7 @@ QUEUED → PLANNING → READY → RUNNING → VALIDATING → RECONCILING → COM
                             └── CANCEL_REQUESTED
 ```
 
-`RECONCILING` resolves unknown external effects, leases, emulator sessions, or provider responses after validation and before completion (build spec §77); `PAUSED` is entered only by a user or policy directive and resumes to `RUNNING`. Every transition should include a reason, actor, timestamp, task revision, and event ID. The transition function must reject invalid transitions, such as moving a cancelled task directly to completed without a new retry decision.
+`RECONCILING` resolves unknown external effects, leases, emulator sessions, or provider responses after validation and before completion (build spec §77); `PAUSED` is entered only by a user or policy directive and resumes to `RUNNING`. A cancel request is admitted from every non-terminal state, so the edge into `CANCEL_REQUESTED` exists from each of them; `COMPLETED`, `ESCALATED`, and `CANCEL_REQUESTED` are terminal and accept none. Every transition should include a reason, actor, timestamp, task revision, and event ID. The transition function must reject invalid transitions, such as moving a cancelled task directly to completed without a new retry decision.
 
 ### 5.2 Worker state machine
 
@@ -2639,6 +2639,33 @@ Large-project mechanisms — sharded indexes, symbol-level summaries, dependency
 **No embedding or vector path.** `ProjectIndex` MUST NOT build, store, or consult an embedding, vector store, or similarity index of repository source. Candidate discovery is lexical and structural. `SEMANTIC` in BS §19.1 names a selection mode whose fidelity comes from the `RepositorySemanticGraph` and the §59.3 ladder, never from vector similarity (ADR-264).
 
 **Lexical search and structural traversal.** *Lexical search* is candidate discovery by matching query text — a literal, an identifier, or a pattern — against indexed source text, which is what `ProjectIndex` performs. It is the complement of *structural traversal*, which reaches code by following graph edges (containment, dependency, call, test) from an already-identified node. Neither subsumes the other: a symbol reachable only by traversal may have no distinctive name to match, and a symbol named only in a comment or a string literal is reachable lexically but not structurally. A lexical search needs a seed string and a structural traversal needs a seed node, which is why the §59.6 sequence uses both rather than choosing between them. Lexical search is a substrate operation of this section and is not one of the six normative retrieval modes of BS §19.1.
+
+**Ingestion and publication sequence.** Index construction is an ordered, resumable sequence whose every step is bound to one `projectRevision`. It reuses the §47.1 pipeline rather than defining a parallel one:
+
+1. **Enumerate** — classify eligible files under the §47.1 classification rules, honouring the active project's ignore and exclusion rules, producing a file manifest at that revision.
+2. **Fingerprint** — compute the §47.1 SHA-256 content digest per classified file and derive the §47.1 in-memory Merkle DAG over them.
+3. **Segment** — segment each file into structural regions along the boundaries the language adapter already produces (§47.1 step 4; SCHEMAS §2.39). Segmentation consumes the adapter's parse; it is not a second parser.
+4. **Publish** — publish the built generation atomically. A concurrent reader observes either the previous generation or the new one, never a mixture of the two.
+5. **Reconcile** — verify that the published generation answers identically to a cold rebuild at the same revision (capability floor property 4). A mismatch is a defect, not a warning, and the mismatching generation MUST NOT be served.
+
+Steps 1–3 are pure functions of the workspace at a revision and may be ordered freely among themselves; steps 4 and 5 are ordered, and step 5 gates service.
+
+**Incremental synchronisation.** On each of the four BS §6.5 triggers the runtime walks the §47.1 Merkle DAG from its root and prunes every subtree whose digest is unchanged, so an unchanged directory costs no file reads and no re-segmentation. Only the leaves that walk reaches are re-read, re-segmented, and re-published. A deletion purges that file's postings and its symbol nodes; an addition or a modification re-segments only the regions whose own content changed. `ProjectIndex` MUST NOT maintain a second Merkle structure and MUST NOT substitute a second digest algorithm for the §47.1 SHA-256 one.
+
+**Region reuse is content-derived, never offset-derived.** A region's reuse key is a digest of its own content together with its structural identity as the language adapter reports it — never its byte offset and never its line span. Inserting a line above a region shifts the offsets of everything below it; were reuse offset-derived, one insertion would invalidate the whole file and destroy the incremental benefit this section requires. This is the same reason ADR-266 excludes the byte offset from the signature hash, and a region whose content and structural identity are unchanged MUST be reused even when its offsets have moved. A region is not a symbol: ADR-266's signature hash is defined over a *declaration*, so it is not the region reuse key.
+
+**Readiness, availability, and fallback.** `ProjectIndex` reports, for the active revision, how much of the eligible set the served generation covers and how fresh it is. Every query result carries that qualification, and a reader MUST NOT receive partial or stale content without the condition that qualifies it. Readiness is an *operational* status of the index, not a lifecycle: it is not a `TaskExecutionState` (BS §26.14) value and not a `ProductLifecycleState` (BS §33.2) value, it commits no lifecycle transition, and `LifecycleAuthority` remains the only lifecycle committer. To avoid minting a further state vocabulary, index availability is reported in the registered four-state platform-capability vocabulary of BS §79.4 and BS §52.9, exactly as the §49.4 provisioning state machine reports its own status:
+
+| Index condition | BS §79.4 availability | Lexical query | Structural traversal | Admissible in a `ContextPackage`? |
+|---|---|---|---|---|
+| Generation covers the whole eligible set at the active revision | `AVAILABLE` | complete candidate set | permitted | permitted |
+| Generation covers part of the eligible set, or a first build is still running | `REPAIRABLE` | permitted, flagged with the covered ratio | permitted for covered units only | permitted, flagged partial coverage |
+| Generation predates the active revision and the changed-file overlay is available | `REPAIRABLE` | permitted against base plus overlay, flagged stale | permitted, stale regions marked | permitted only where stale regions do not overlap a mutation target |
+| A full rebuild is in progress over a preserved prior generation | `REPAIRABLE` | permitted against the preserved generation, flagged rebuilding | permitted | permitted, flagged rebuilding |
+| No generation exists for the revision, or the generation is unreadable after a storage or shard failure | `UNAVAILABLE` | rejected | from loaded parses only | prohibited for a mutation step |
+| Index storage is intact but the user must act, for example an unusable index root | `USER_REQUIRED` | rejected | from loaded parses only | prohibited for a mutation step |
+
+When a query is rejected or qualified, the fallback is the deterministic direct scan of repository source — always available, always authoritative, and never gated on index state (ADR-264 rule 6). Degraded index availability changes how a query is answered and how its result is qualified; it never decides whether valid work may proceed, and it is not a usage control (ADR-218). A rejected index query MUST be reported as a rejected query together with its fallback, never as an empty candidate set, so that the absence of a candidate is never mistaken for the absence of a match.
 
 ---
 
@@ -7054,6 +7081,66 @@ Steps 1–8 are kernel events in the event store (§45.2), so replay reconstruct
 ### 88.6 Architecture tests
 
 `TEST-SPEC-001` proves, against an Android fixture with two comparable approaches: parallel candidates leave the primary workspace untouched; the winner is selected only from identical validation evidence; a tie and a universal failure both escalate instead of selecting; a losing candidate's code is absent from the promoted artifact while its failure signature is present in memory; a restart during speculation replays every candidate to a consistent state; and an admission denial results in exactly one executed approach. Its evidence artifact is `EV-SPEC-001`, the milestone-level (M92) constituent of the capability evidence `EV-VER-001` that `CAP.ANDROID.QUALITY_GATE` resolves through build spec §67.15; `EV-VER-001` is not complete for that capability while `EV-SPEC-001` is missing.
+
+## 89. Android Capability Registry and Runtime Record Contract
+
+**ContractId:** none — record ownership section.
+**Authoritative build-spec section:** build spec §67.8 registers M11 under `CONTRACT.RUNTIME.SCOPE`; this section adds the record shapes that milestone needs and no new contract.
+**Role:** normative owner of eleven Android registry and runtime records; it adds no authority.
+
+Development plan §14 (M11) requires an internal Android capability registry, technology compositions, toolchain locks, representative fixture records, environment diagnostics, an emulator session identity, Android log, install, and reload status, and a signing configuration record. This section is their single normative owner. Each record's field list is the block named beside it in `nirman-schemas.md`; the block carries the fields and this section carries their meaning, the moment the record is written, and the rule that it grants nothing.
+
+Every record in this section is written inside the transaction of the operation that produced the fact it records, by that operation's existing authority: preflight writes a diagnostic, the device operation writes a session, install, or reload status, the build writes a log entry. A record is a durable observation of a decision an existing authority already made. It is not a second authority, it commits no lifecycle transition, and no component may read one as permission to act. A record is immutable once committed; a change of the observed fact produces a new record with a new identity and a later timestamp, and history is never rewritten.
+
+The blocks state field names only. A state field carries the value the committing operation decided; where a closed value set exists, its owning section states it and this section does not state a second one.
+
+### 89.1 Android capability registry and composition identity
+
+`AndroidCapabilityRegistry` is the project-scoped registry of what the project may compose and has proven: the technology compositions it admits, its toolchain locks, its emulator device matrix, its fixtures, and its known exclusions. `registryId` identifies one committed revision of the registry, and `schemaVersion` is the version of this record shape, so a reader never assumes the current shape for an older record. `TechnologyComposition` is one admitted combination of language, UI framework, runtime layer, native modules, build plugins, and device APIs; `compositionId` is its stable identity and `mixedArchitecture` records whether the composition combines more than one language or UI framework. `ToolchainLock` pins one component (JDK, Gradle, Android SDK platform, build tools, platform tools, emulator, or system image) to `lockedVersion` inside `compatibleRange`; it records an existing lock decision and does not make one. `FixtureRecord` is the evidence status of one representative fixture of one composition, with `lastVerifiedAtEpochSeconds` as the time of the last observation that supports that status. `KnownExclusion` records a composition the project does not support, with the `rationale` that makes the exclusion reviewable.
+
+The registry is a durable record, never a configuration file that a model may edit in place. A resolver that selects a composition reads the registry and proposes; the registry is replaced only by a committed transaction that writes a new `registryId`.
+
+> **Schema projection:** `AndroidCapabilityRegistry` is defined in `nirman-schemas.md` §2.140. Owner: TA §89.1.
+
+> **Schema projection:** `TechnologyComposition` is defined in `nirman-schemas.md` §2.141. Owner: TA §89.1.
+
+> **Schema projection:** `ToolchainLock` is defined in `nirman-schemas.md` §2.142. Owner: TA §89.1.
+
+> **Schema projection:** `FixtureRecord` is defined in `nirman-schemas.md` §2.143. Owner: TA §89.1.
+
+> **Schema projection:** `KnownExclusion` is defined in `nirman-schemas.md` §2.144. Owner: TA §89.1.
+
+### 89.2 Android environment diagnostics
+
+`AndroidDiagnostic` records one detected condition of the Java, Android SDK, emulator, package-manager, or device environment: its `kind`, the `message` a user can read, the `remediation` the runtime proposes, the `status` that classifies the condition in the four-state capability vocabulary of build spec §79.4, and the time it was `detectedAtEpochSeconds`. A diagnostic reports a detected fact. Raising a capability classification remains the decision of the planner named in §84; the diagnostic is the evidence that decision reads, not the decision.
+
+> **Schema projection:** `AndroidDiagnostic` is defined in `nirman-schemas.md` §2.145. Owner: TA §89.2.
+
+### 89.3 Emulator session identity
+
+`DeviceSession` is the identity of one observed device or emulator instance as a task sees it: `deviceId`, `formFactor`, `apiLevel`, `isEmulator`, and `connectionState`. A session record is written when a device operation observes the instance and when the observation changes. It carries no lease, no reservation, and no ownership claim; the device-operation authority remains the only component that serializes work on the instance.
+
+> **Schema projection:** `DeviceSession` is defined in `nirman-schemas.md` §2.146. Owner: TA §89.3.
+
+### 89.4 Android logs, install, and reload status
+
+`AndroidLogEntry` is one log line read from the device or produced by the runtime's own Android operation: `entryId`, `tag`, `level`, `message`, and `recordedAtEpochSeconds`. `InstallStatus` records the outcome of installing one `packageName` on one `deviceId`: `state`, `installedAtEpochSeconds`, and `errorMessage` when the state is a failure. `ReloadStatus` records the outcome of reloading the running application on one `deviceId`: `state`, `reloadedAtEpochSeconds`, and `errorMessage`. All three are observations of an operation that already ran. A status record never advances a preview, a validation, or a completion decision by itself; the authorities of §73 and §64 read it as evidence.
+
+> **Schema projection:** `AndroidLogEntry` is defined in `nirman-schemas.md` §2.147. Owner: TA §89.4.
+
+> **Schema projection:** `InstallStatus` is defined in `nirman-schemas.md` §2.148. Owner: TA §89.4.
+
+> **Schema projection:** `ReloadStatus` is defined in `nirman-schemas.md` §2.149. Owner: TA §89.4.
+
+### 89.5 Signing configuration
+
+`SigningConfig` is the project's declaration of how a release artifact is signed: `configId`, the `keystoreReference` that locates the keystore, `keyAlias`, `signingScheme`, and the `keystorePasswordReference` and `keyPasswordReference` that locate the secrets. The two credential fields hold references into the credential store, never a password, and no password, keystore content, or key material is written into project source, a log, an event, or a record (build spec §1.5 secrets rule; M11 work item 6). The signing decision itself belongs to the signing policy that §74 export applies; this record supplies its input.
+
+> **Schema projection:** `SigningConfig` is defined in `nirman-schemas.md` §2.150. Owner: TA §89.5.
+
+### 89.6 Verification
+
+No record in this section has a separate fixture identity: M11's exit gate (development plan §14) is the gate that produces and verifies them, and the certifying evidence remains the one that gate names. A record type that gains a consumer without an exit-gate observation is an incomplete M11 work item, not an accepted record.
 
 ---
 

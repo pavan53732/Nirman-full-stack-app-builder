@@ -1259,7 +1259,10 @@ def check_command_payload_field_coverage(docs, R, D, root):
     # field in the Rust struct when the names diverged before the check
     # existed (e.g. legacy fields that predate the canonical record).
     #
-    # For M11 domain types, `ta_schema_name` is None: there is no canonical
+    # Every M11 domain record now has a canonical block in
+    # `nirman-schemas.md` group 2 (owner TA §89), so no target below
+    # falls back to an inline field list: the document is the contract.
+    # For the record:
     # fenced text block in TA yet, so the check asserts the struct itself
     # exists with the expected field set declared in the check's
     # `mandatory_fields_subset`. Once a canonical TA block exists, set
@@ -1281,60 +1284,51 @@ def check_command_payload_field_coverage(docs, R, D, root):
          {}),
         # M11 work item 1: Android capability registry
         ("AndroidCapabilityRegistry",
-         domain_crate, None,
-         {"schemaVersion", "registryId", "compositions", "toolchainLocks",
-          "deviceMatrix", "fixtures", "knownExclusions"},
+         domain_crate, "AndroidCapabilityRegistry",
+         None,
          {}),
         ("TechnologyComposition",
-         domain_crate, None,
-         {"compositionId", "language", "uiFramework", "runtimeLayer",
-          "nativeModules", "buildPlugins", "deviceApis",
-          "mixedArchitecture"},
+         domain_crate, "TechnologyComposition",
+         None,
          {}),
         ("ToolchainLock",
-         domain_crate, None,
-         {"component", "lockedVersion", "compatibleRange"},
+         domain_crate, "ToolchainLock",
+         None,
          {}),
         ("DeviceMatrixEntry",
          domain_crate, "DeviceMatrixEntry",
          None,
          {}),
         ("FixtureRecord",
-         domain_crate, None,
-         {"fixtureId", "compositionId", "evidenceStatus",
-          "lastVerifiedAtEpochSeconds"},
+         domain_crate, "FixtureRecord",
+         None,
          {}),
         ("KnownExclusion",
-         domain_crate, None,
-         {"exclusionId", "description", "rationale"},
+         domain_crate, "KnownExclusion",
+         None,
          {}),
         # M11 work item 2: diagnostics
         ("AndroidDiagnostic",
-         domain_crate, None,
-         {"schemaVersion", "diagnosticId", "kind", "status", "message",
-          "remediation", "detectedAtEpochSeconds"},
+         domain_crate, "AndroidDiagnostic",
+         None,
          {}),
         # M11 work item 3: device-manager abstraction
         ("DeviceSession",
-         domain_crate, None,
-         {"deviceId", "formFactor", "apiLevel", "connectionState",
-          "isEmulator"},
+         domain_crate, "DeviceSession",
+         None,
          {}),
         # M11 work item 4: logs, install, reload
         ("AndroidLogEntry",
-         domain_crate, None,
-         {"schemaVersion", "entryId", "tag", "level", "message",
-          "recordedAtEpochSeconds"},
+         domain_crate, "AndroidLogEntry",
+         None,
          {}),
         ("InstallStatus",
-         domain_crate, None,
-         {"schemaVersion", "deviceId", "packageName", "state",
-          "installedAtEpochSeconds", "errorMessage"},
+         domain_crate, "InstallStatus",
+         None,
          {}),
         ("ReloadStatus",
-         domain_crate, None,
-         {"schemaVersion", "deviceId", "state", "reloadedAtEpochSeconds",
-          "errorMessage"},
+         domain_crate, "ReloadStatus",
+         None,
          {}),
         # M11 work item 5: APK build profiles and delivery. PackagingProfile
         # is the BS §5.7.3 canonical block (TA §36.1 carries the identical
@@ -1356,9 +1350,8 @@ def check_command_payload_field_coverage(docs, R, D, root):
          {}),
         # M11 work item 6: signing configuration
         ("SigningConfig",
-         domain_crate, None,
-         {"configId", "keystoreReference", "keyAlias", "signingScheme",
-          "keystorePasswordReference", "keyPasswordReference"},
+         domain_crate, "SigningConfig",
+         None,
          {}),
     ]
 
@@ -1388,10 +1381,10 @@ def check_command_payload_field_coverage(docs, R, D, root):
             required = (set(canonical) if mandatory_subset is None
                         else mandatory_subset)
         else:
-            # No canonical TA block for this struct yet. The check falls back
-            # to the field set declared inline in the `mandatory_subset`,
-            # which is the M11 domain-schema source of truth until a fenced
-            # block is added to the spec.
+            # No canonical block reaches this struct. The check falls back
+            # to the field set declared inline in `mandatory_subset`, and
+            # requires one, because a target with neither a block nor an
+            # inline list cannot be verified at all.
             if mandatory_subset is None:
                 D.add("command payload coverage", struct_name,
                       "no canonical TA block and no mandatory_subset declared; "
@@ -5573,6 +5566,25 @@ def check_repository_intelligence_determinism(docs, D):
         # discovery is a substrate operation, never a seventh mode.
         (re.search(r"exactly six normative retrieval modes", bs) is not None, "BS §19.1",
          "§19.1 lost the exactly-six normative retrieval modes invariant"),
+        # The index reuses the existing workspace Merkle DAG and digest algorithm
+        # instead of introducing a second structure (ADR-265 clause 4; §47.1).
+        (_sec_has(ta, "47.6", "MUST NOT maintain a second Merkle structure"), "TA §47.6",
+         "§47.6 lost the single-Merkle-structure rule and may now duplicate §47.1's DAG"),
+        (_sec_has(ta, "47.6", "MUST NOT substitute a second digest algorithm"), "TA §47.6",
+         "§47.6 lost the single-digest-algorithm rule"),
+        # Region reuse must not be offset-derived, or one insertion invalidates the
+        # whole file and the incremental obligation becomes unreachable (ADR-266 rule 2).
+        (_sec_has(ta, "47.6", "never its byte offset and never its line span"), "TA §47.6",
+         "§47.6 lost the content-derived region-reuse rule (ADR-266)"),
+        # Readiness is an operational status reported in an existing vocabulary,
+        # never a third lifecycle state set.
+        (_sec_has(ta, "47.6", "not a `TaskExecutionState`"), "TA §47.6",
+         "§47.6 lost the statement that index readiness is not a lifecycle state"),
+        (_sec_has(ta, "47.6", "four-state platform-capability vocabulary of BS §79.4"), "TA §47.6",
+         "§47.6 stopped reporting index availability in the registered BS §79.4 vocabulary"),
+        # A rejected query must never be indistinguishable from an empty result.
+        (_sec_has(bs, "6.5", "never as an empty candidate set"), "BS §6.5",
+         "§6.5 lost the rule that a rejected index query is never reported as an empty result"),
     ]
     for ok, where, msg in locks:
         if not ok:

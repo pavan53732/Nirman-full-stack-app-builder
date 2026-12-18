@@ -297,6 +297,18 @@ CASES = {
         TA, "The twenty-four upper-case rows are the closed skill capability-id vocabulary",
         "The forty upper-case rows are the closed skill capability-id vocabulary",
         "semantic documentation"),
+    "a second Merkle structure reintroduced": (
+        TA, "MUST NOT maintain a second Merkle structure",
+        "MAY maintain a second Merkle structure",
+        "semantic documentation"),
+    "region reuse made offset-derived": (
+        TA, "never its byte offset and never its line span",
+        "its byte offset and its line span",
+        "semantic documentation"),
+    "rejected index query reported as an empty result": (
+        BS, "never as an empty candidate set",
+        "as an empty candidate set",
+        "semantic documentation"),
 
     # ---- ADR-218: AI-usage budget vocabulary must not return
     "budget exhaustion outcome reintroduced": (
@@ -1685,8 +1697,8 @@ CASES = {
           os.path.join(REPO, "crates/nirman-ipc/src/lib.rs")),)),
     "command payload field removed from preview request": (
         "crates/nirman-preview/src/lib.rs",
-        "    pub workspace_root: Option<String>,\n",
-        "    pub workspace_root_removed: Option<String>,\n",
+        "    pub workspace_root: String,\n",
+        "    pub workspace_root_removed: String,\n",
         "command payload coverage",
         (("crates/nirman-preview/src/lib.rs",
           os.path.join(REPO, "crates/nirman-preview/src/lib.rs")),)),
@@ -1739,57 +1751,57 @@ CASES = {
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "android diagnostic body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub status: DiagnosticStatus,\n",
-        "    pub status_removed: DiagnosticStatus,\n",
+        "    pub status: Vec<String>,\n",
+        "    pub status_removed: Vec<String>,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "device session body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub connection_state: ConnectionState,\n",
-        "    pub connection_state_removed: ConnectionState,\n",
+        "    pub connection_state: String,\n",
+        "    pub connection_state_removed: String,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "android log entry body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub level: LogEntryLevel,\n",
-        "    pub level_removed: LogEntryLevel,\n",
+        "    pub level: String,\n",
+        "    pub level_removed: String,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "install status body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub state: InstallState,\n",
-        "    pub state_removed: InstallState,\n",
+        "    pub installed_at_epoch_seconds: u64,\n",
+        "    pub installed_at_epoch_seconds_removed: u64,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "reload status body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub state: ReloadState,\n",
-        "    pub state_removed: ReloadState,\n",
+        "    pub reloaded_at_epoch_seconds: u64,\n",
+        "    pub reloaded_at_epoch_seconds_removed: u64,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "packaging profile body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub required_artifacts: RequiredArtifacts,\n",
-        "    pub required_artifacts_removed: RequiredArtifacts,\n",
+        "    pub required_artifacts: Vec<String>,\n",
+        "    pub required_artifacts_removed: Vec<String>,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "export verification record body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub destination_file_identity: FileIdentity,\n",
-        "    pub destination_file_identity_removed: FileIdentity,\n",
+        "    pub destination_file_identity: String,\n",
+        "    pub destination_file_identity_removed: String,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
     "signing config body removed": (
         "crates/nirman-domain/src/lib.rs",
-        "    pub signing_scheme: SigningScheme,\n",
-        "    pub signing_scheme_removed: SigningScheme,\n",
+        "    pub signing_scheme: String,\n",
+        "    pub signing_scheme_removed: String,\n",
         "command payload coverage",
         (("crates/nirman-domain/src/lib.rs",
           os.path.join(REPO, "crates/nirman-domain/src/lib.rs")),)),
@@ -3031,7 +3043,7 @@ def main():
         _copy_fixture(tmp, RUST_SOURCES)
         path = os.path.join(tmp, TA)
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write("\n### 88.7 FixtureSeedPlanner\n\nThe `FixtureSeedPlanner` plans seed data; the scheduler and the evidence ledger are named in prose only.\n\n")
+            fh.write("\n### 89.7 FixtureSeedPlanner\n\nThe `FixtureSeedPlanner` plans seed data; the scheduler and the evidence ledger are named in prose only.\n\n")
             fh.write("| Component | Responsibility |\n|---|---|\n| FixtureSeedRegistry | Holds fixture seeds |\n\n")
             fh.write("- `FixtureSeedValidator`: validates a seed against the `FixtureSeedRegistry` and the `TaskScheduler`.\n")
         rc, out = run(tmp)

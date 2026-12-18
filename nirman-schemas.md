@@ -1186,6 +1186,7 @@ EnvironmentCapabilityRecord
 - tool_versions
 - environment_fingerprint
 - capability_results
+- security_software_interference
 - repair_attempts
 - required_user_actions
 - runtime_validation_available
@@ -2395,7 +2396,9 @@ ModelRequest
 - requestId
 - taskId
 - workerId
+- sessionId
 - conversationId
+- traceId
 - modelId
 - systemInstructions
 - messagesOrInputItems
@@ -2403,6 +2406,9 @@ ModelRequest
 - responseSchemaOptional
 - modalities
 - contextReferences
+- contextClassification
+- toolPolicy
+- maximumContextLimit
 - temperatureOptional
 - reasoningSettings
 - serviceTierOptional
@@ -5252,6 +5258,154 @@ MaskedRegion
 - createdAt
 - evidenceIds: list<string>
 ```
+### 2.140 AndroidCapabilityRegistry
+
+**Owner:** TA §89.1 · **Contract:** — · **Projected at:** —
+
+```text
+AndroidCapabilityRegistry
+- compositions
+- deviceMatrix
+- fixtures
+- knownExclusions
+- registryId
+- schemaVersion
+- toolchainLocks
+```
+
+### 2.141 TechnologyComposition
+
+**Owner:** TA §89.1 · **Contract:** — · **Projected at:** —
+
+```text
+TechnologyComposition
+- buildPlugins
+- compositionId
+- deviceApis
+- language
+- mixedArchitecture
+- nativeModules
+- runtimeLayer
+- uiFramework
+```
+
+### 2.142 ToolchainLock
+
+**Owner:** TA §89.1 · **Contract:** — · **Projected at:** —
+
+```text
+ToolchainLock
+- compatibleRange
+- component
+- lockedVersion
+```
+
+### 2.143 FixtureRecord
+
+**Owner:** TA §89.1 · **Contract:** — · **Projected at:** —
+
+```text
+FixtureRecord
+- compositionId
+- evidenceStatus
+- fixtureId
+- lastVerifiedAtEpochSeconds
+```
+
+### 2.144 KnownExclusion
+
+**Owner:** TA §89.1 · **Contract:** — · **Projected at:** —
+
+```text
+KnownExclusion
+- description
+- exclusionId
+- rationale
+```
+
+### 2.145 AndroidDiagnostic
+
+**Owner:** TA §89.2 · **Contract:** — · **Projected at:** —
+
+```text
+AndroidDiagnostic
+- detectedAtEpochSeconds
+- diagnosticId
+- kind
+- message
+- remediation
+- schemaVersion
+- status
+```
+
+### 2.146 DeviceSession
+
+**Owner:** TA §89.3 · **Contract:** — · **Projected at:** —
+
+```text
+DeviceSession
+- apiLevel
+- connectionState
+- deviceId
+- formFactor
+- isEmulator
+```
+
+### 2.147 AndroidLogEntry
+
+**Owner:** TA §89.4 · **Contract:** — · **Projected at:** —
+
+```text
+AndroidLogEntry
+- entryId
+- level
+- message
+- recordedAtEpochSeconds
+- schemaVersion
+- tag
+```
+
+### 2.148 InstallStatus
+
+**Owner:** TA §89.4 · **Contract:** — · **Projected at:** —
+
+```text
+InstallStatus
+- deviceId
+- errorMessage
+- installedAtEpochSeconds
+- packageName
+- schemaVersion
+- state
+```
+
+### 2.149 ReloadStatus
+
+**Owner:** TA §89.4 · **Contract:** — · **Projected at:** —
+
+```text
+ReloadStatus
+- deviceId
+- errorMessage
+- reloadedAtEpochSeconds
+- schemaVersion
+- state
+```
+
+### 2.150 SigningConfig
+
+**Owner:** TA §89.5 · **Contract:** — · **Projected at:** —
+
+```text
+SigningConfig
+- configId
+- keyAlias
+- keyPasswordReference
+- keystorePasswordReference
+- keystoreReference
+- signingScheme
+```
+
 
 ## 3. Canonical schema registry
 
@@ -5510,6 +5664,17 @@ LaunchSession
 FrameStamp
 NormalizationProfile
 MaskedRegion
+AndroidCapabilityRegistry
+TechnologyComposition
+ToolchainLock
+FixtureRecord
+KnownExclusion
+AndroidDiagnostic
+DeviceSession
+AndroidLogEntry
+InstallStatus
+ReloadStatus
+SigningConfig
 ```
 
 The registered identities below are prose-defined normative records: their shape is fixed by the cited section's normative text, and they carry no projected field block by declaration (ADR-241). An identity here that gains a field block MUST be removed from this list in the same change; a registered name with neither a field block nor an entry here is a structure defect (build spec §67.11).

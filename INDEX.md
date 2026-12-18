@@ -185,6 +185,7 @@
 | §86 | Conversation Context Implementation Contract |
 | §87 | Change Intelligence Implementation Contract |
 | §88 | Speculative Candidate Branching Runtime |
+| §89 | Android Capability Registry and Runtime Record Contract |
 
 ### Schema document (`nirman-schemas.md`)
 
@@ -461,6 +462,17 @@
 | `FrameStamp` | §2.137 | TA §10.7 | CONTRACT.RUNTIME.PREVIEW_SYNC | TA §10.7 |
 | `NormalizationProfile` | §2.138 | TA §74.2 | CONTRACT.RUNTIME.E2E | — |
 | `MaskedRegion` | §2.139 | TA §74.2 | CONTRACT.RUNTIME.E2E | — |
+| `AndroidCapabilityRegistry` | §2.140 | TA §89.1 | — | — |
+| `TechnologyComposition` | §2.141 | TA §89.1 | — | — |
+| `ToolchainLock` | §2.142 | TA §89.1 | — | — |
+| `FixtureRecord` | §2.143 | TA §89.1 | — | — |
+| `KnownExclusion` | §2.144 | TA §89.1 | — | — |
+| `AndroidDiagnostic` | §2.145 | TA §89.2 | — | — |
+| `DeviceSession` | §2.146 | TA §89.3 | — | — |
+| `AndroidLogEntry` | §2.147 | TA §89.4 | — | — |
+| `InstallStatus` | §2.148 | TA §89.4 | — | — |
+| `ReloadStatus` | §2.149 | TA §89.4 | — | — |
+| `SigningConfig` | §2.150 | TA §89.5 | — | — |
 | `CanonicalSchemaRegistry` | §3.1 | TA §36.1 | — | — |
 
 ## 4. Milestone → section
