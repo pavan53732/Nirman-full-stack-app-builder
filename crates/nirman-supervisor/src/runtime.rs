@@ -19,10 +19,11 @@
 //!   fair-share scheduler; it launches nothing.
 
 use nirman_control_plane::{
-    EventRecord, FairShareConfig, FairShareScheduler, Ledger, LedgerError, RuntimeLoop,
-    RuntimeTickDecision, RuntimeTickInput, TaskClaim, TaskRecord, WorkerLeaseReclaim,
-    WorkerRunRecord,
+    BackgroundContinuityRecord, EventRecord, FairShareConfig, FairShareScheduler, Ledger,
+    LedgerError, ReconciliationState, RuntimeLoop, RuntimeTickDecision, RuntimeTickInput,
+    TaskClaim, TaskRecord, WorkerLeaseReclaim, WorkerRunRecord,
 };
+use nirman_domain::lifecycle::{ProductLifecycleState, TaskExecutionState};
 use sha2::{Digest, Sha256};
 
 /// The version of the runtime configuration that participates in a tick
@@ -391,7 +392,88 @@ impl RuntimeService {
             stale_claim_before: now.saturating_sub(self.claim_stale_seconds),
             now,
         };
-        RuntimeLoop::new(ledger, self.fair).tick(&input)
+        let decision = RuntimeLoop::new(ledger, self.fair).tick(&input)?;
+        if !decision.replayed {
+            self.project_continuity(ledger, project_id, &decision, now)?;
+        }
+        Ok(decision)
+    }
+
+    /// Project the durable continuity state of every task in the project.
+    ///
+    /// The projection is derived from the task rows and live worker leases the
+    /// tick just read. Writing it never changes task, evidence, preview,
+    /// artifact, promotion, or completion truth.
+    fn project_continuity(
+        &self,
+        ledger: &Ledger,
+        project_id: &str,
+        decision: &RuntimeTickDecision,
+        now: u64,
+    ) -> Result<(), LedgerError> {
+        for task in ledger.tasks_for_project(project_id)? {
+            let continuity_id = format!("continuity:{}", task.task_id);
+            let existing = ledger.continuity_projection(&continuity_id)?;
+            let version = existing.as_ref().map_or(1, |record| record.state_version);
+            let lifecycle_ref = format!("task-lifecycle:{}:r{}", task.task_id, task.revision);
+            let mut record = BackgroundContinuityRecord::new(
+                &continuity_id,
+                &task.project_id,
+                &task.task_id,
+                "supervisor:local",
+                "windows-session:local",
+                &lifecycle_ref,
+                now,
+            );
+            record.state_version = version;
+            record.last_durable_event_id = decision.output_event_sequence;
+            record.evidence_status = if task.state == TaskExecutionState::Completed {
+                "PRESENT"
+            } else {
+                "NOT_COLLECTED"
+            }
+            .to_owned();
+            if let Some(lease) = ledger.active_worker_lease(&task.task_id)? {
+                record.lease_reference = Some(lease.lease_id);
+                record.fencing_token = Some(lease.lease_epoch);
+            }
+            let product_lifecycle = match task.state {
+                TaskExecutionState::Queued | TaskExecutionState::Planning => {
+                    ProductLifecycleState::Planning
+                }
+                TaskExecutionState::Ready
+                | TaskExecutionState::Running
+                | TaskExecutionState::WaitingResource
+                | TaskExecutionState::Paused => ProductLifecycleState::Implementing,
+                TaskExecutionState::WaitingApproval | TaskExecutionState::Escalated => {
+                    ProductLifecycleState::UserRequired
+                }
+                TaskExecutionState::Recovering
+                | TaskExecutionState::FailedRetryable
+                | TaskExecutionState::Reconciling => ProductLifecycleState::Recovering,
+                TaskExecutionState::Validating => ProductLifecycleState::Validating,
+                TaskExecutionState::CancelRequested => ProductLifecycleState::Cancelled,
+                TaskExecutionState::Completed => ProductLifecycleState::Completed,
+            };
+            if task.state == TaskExecutionState::Reconciling {
+                record.continuity_dimensions.reconciliation_state = ReconciliationState::Required;
+            }
+            record.recompute(
+                product_lifecycle,
+                task.state == TaskExecutionState::Completed,
+                now,
+            );
+            if matches!(
+                task.state,
+                TaskExecutionState::Recovering
+                    | TaskExecutionState::FailedRetryable
+                    | TaskExecutionState::Reconciling
+            ) {
+                record.interruption_cause = Some(format!("task:{}", task.state.as_str()));
+            }
+            ledger.save_continuity_projection(&record)?;
+        }
+        Ok(())
     }
 
     /// Run one tick per project, most deserving first (TA §7.2).
@@ -563,6 +645,53 @@ mod tests {
             second.output_event_sequence, first.output_event_sequence,
             "a replay records no second event"
         );
+    }
+
+    #[test]
+    fn a_tick_projects_continuity_and_survives_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "nirman-continuity-{}-{}.db",
+            std::process::id(),
+            now_epoch_seconds()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let decision = {
+            let ledger = Ledger::open(&path).expect("file ledger");
+            ledger
+                .create_task("project-a", "task-1", "goal")
+                .expect("task");
+            let service = RuntimeService::default();
+            let decision = service
+                .tick_project(&ledger, "project-a", 1_000)
+                .expect("tick");
+            assert!(!decision.replayed);
+            let projected = ledger
+                .continuity_projections_for_task("project-a", "task-1")
+                .expect("projection");
+            assert_eq!(projected.len(), 1);
+            assert!(projected[0].state_version >= 2);
+            assert_eq!(
+                projected[0].last_durable_event_id,
+                decision.output_event_sequence
+            );
+            let events = ledger.events_after("project-a", 0).expect("events");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.event_type == "continuity.projected")
+            );
+            decision
+        };
+        let reopened = Ledger::open(&path).expect("reopen");
+        let projected = reopened
+            .continuity_projections_for_task("project-a", "task-1")
+            .expect("projection");
+        assert_eq!(projected.len(), 1);
+        assert_eq!(
+            projected[0].last_durable_event_id,
+            decision.output_event_sequence
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

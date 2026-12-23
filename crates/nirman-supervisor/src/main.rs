@@ -3322,6 +3322,78 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_policy_admits_only_its_installed_ui_image() {
+        let layout =
+            std::env::temp_dir().join(format!("nirman-installed-layout-{}", std::process::id()));
+        let supervisor_image = layout.join("NirmanSupervisor.exe");
+        let ui_image = layout.join("Nirman.exe");
+        assert_eq!(
+            peer_policy(&supervisor_image),
+            PeerPolicy::Installed {
+                ui_image: ui_image.clone()
+            }
+        );
+        let own_sid = "S-1-5-21-1-2-3-1001";
+        let peer = |image_path: PathBuf, sid: &str, session: u32| {
+            nirman_supervisor::win32_pipe::PeerIdentity {
+                process_id: 4242,
+                session_id: session,
+                image_path,
+                user_sid: sid.to_owned(),
+            }
+        };
+        let policy = peer_policy(&supervisor_image);
+        assert_eq!(
+            peer_refusal(&policy, own_sid, 1, &peer(ui_image, own_sid, 1)),
+            None,
+            "the installed Nirman.exe is admitted"
+        );
+        assert!(
+            peer_refusal(
+                &policy,
+                own_sid,
+                1,
+                &peer(
+                    layout.join("Nirman.exe"),
+                    own_sid.to_ascii_lowercase().as_str(),
+                    1
+                )
+            )
+            .is_none(),
+            "case and separator normalization matches the installed image"
+        );
+        assert!(
+            peer_refusal(
+                &policy,
+                own_sid,
+                1,
+                &peer(layout.join("NirmanWorker.exe"), own_sid, 1)
+            )
+            .is_some()
+        );
+        assert!(
+            peer_refusal(
+                &policy,
+                own_sid,
+                1,
+                &peer(layout.join("Nirman.exe"), "S-1-5-21-1-2-3-2002", 1)
+            )
+            .is_some(),
+            "another local user is denied"
+        );
+        assert!(
+            peer_refusal(
+                &policy,
+                own_sid,
+                1,
+                &peer(layout.join("Nirman.exe"), own_sid, 2)
+            )
+            .is_some(),
+            "another Windows session is denied"
+        );
+    }
+
+    #[test]
     fn the_pipe_override_is_not_an_accepted_argument() {
         assert!(matches!(
             parse_args(&["--db".into(), "state.db".into()]),
