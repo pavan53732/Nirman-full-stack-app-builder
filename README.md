@@ -8,7 +8,7 @@ Nirman is a **Windows-first desktop application** that lets a user describe an A
 
 ## Read this first if you are an agent
 
-This repository is currently a specification and documentation test suite. There is no product implementation — no C#, no Rust, no WinUI 3, no binaries. Nothing here compiles, because there is nothing yet to compile. The documentation verifier and test harness are present in `tools/` and are executable locally; this repository does not itself evidence a current certification run.
+This repository is currently a specification and documentation test suite. The committed tree contains no product implementation, and no capability is certified. A local working tree may additionally hold uncommitted development sources (for example a Rust workspace under `crates/`, a WinUI 3 host under `host/`, and Android fixtures under `fixtures/`); those are not part of the repository, are not certified, and raise no capability status. The documentation verifier and test harness are present in `tools/` and are executable locally; this repository does not itself evidence a current certification run.
 
 If you are an AI agent operating on this repository, read `AGENTS.md` in full before acting. It is the binding rulebook. In particular:
 
@@ -72,7 +72,7 @@ None of this runs today. It is the specified behavior, written down so it can be
 
 This repository currently contains the specification for Nirman, not an implementation of it. The ten root documents (ADR-220), the contract-graph verifier and its harness under `tools/`, and the ninety-two v1 skill instruction bodies with their `skill.json` manifests are part of the working tree; the ten root Markdown files are the complete canonical root document set.
 
-The host architecture was migrated to C#/.NET + WinUI 3 with the Windows App SDK, communicating with a Rust/Tokio supervisor over a named-pipe SupervisorConnection, with native WinUI editor and terminal surfaces (ADR-108, and the host-migration decisions that followed it). That target architecture is settled and is described throughout the canonical documents. No source implementing it has been written yet.
+The host architecture was migrated to C#/.NET + WinUI 3 with the Windows App SDK, communicating with a Rust/Tokio supervisor over a named-pipe SupervisorConnection, with native WinUI editor and terminal surfaces (ADR-108, and the host-migration decisions that followed it). That target architecture is settled and is described throughout the canonical documents. No source implementing it is committed to this repository; uncommitted local sources in a working tree are uncertified and do not change any capability status.
 
 An earlier working tree held a pre-migration prototype built on React, Vite, TypeScript and Tauri. It was removed in commit b3c7ffe because the migration decision excludes that stack (AGENTS.md §17). Its history remains in git. Any status statement carried over from that prototype does not describe the current architecture and is not evidence for it.
 
@@ -80,12 +80,13 @@ An earlier working tree held a pre-migration prototype built on React, Vite, Typ
 |---|---|
 | Product and architecture specification | Complete and cross-linked across the canonical documents (build spec, technical architecture, schema document, milestones, ADRs) |
 | Android-only generated-target invariant | Specified |
-| Host architecture (C#/.NET + WinUI 3 + Windows App SDK) | Decided and specified; no source written |
-| Rust/Tokio control plane | Specified; no source written |
-| SQLite durable ledger | Specified; no source written |
-| Android synthesis, build, preview, and delivery | Specified; no source written |
+| Host architecture (C#/.NET + WinUI 3 + Windows App SDK) | Decided and specified; no certified implementation |
+| Rust/Tokio control plane | Specified; no certified implementation |
+| SQLite durable ledger | Specified; no certified implementation |
+| Android synthesis, build, preview, and delivery | Specified; no certified implementation |
 | All 28 registered capabilities | `PLANNED` (BS §5.7 registry; §5.6 is the coverage matrix) |
 | Documentation verifier and mutation harness | Present in tools/ (verify_contract_graph.py and test_verify_contract_graph.py); certification requires an actual clean verifier and conformance run with zero defects — the repository does not itself evidence a run |
+| Local uncommitted development sources | May exist in a working tree (Rust workspace, WinUI 3 host, Android fixtures) but are not part of the repository and are not certified; they raise no capability status |
 | Windows `.exe` release | Not produced |
 
 Every row that says "specified" means exactly that: a contract exists and is machine-checkable in principle. It does not mean code exists, compiles, or has been observed to run.
@@ -347,7 +348,7 @@ Host environment, target platform, validation platform, and certification status
 
 ### Paths referenced by the specification but not yet present
 
-The canonical documents describe a repository layout that implementation will create. The runtime code does not exist yet: `Cargo.toml`, `crates/` beyond the skill instruction bodies, `apps/desktop/`, `tests/`, `fixtures/`, and `config/`. The documentation verifier, its mutation harness, and the local certification entry points are present in `tools/` (`verify_contract_graph.py`, `test_verify_contract_graph.py`, `verify.sh`, and `verify.ps1`). Other runtime paths are design targets, not current contents.
+The canonical documents describe a repository layout that implementation will create. No runtime code is committed to this repository: `Cargo.toml`, `crates/` beyond the skill instruction bodies, `apps/desktop/`, `tests/`, `fixtures/`, and `config/` are absent from it; a local working tree may hold uncommitted copies that are not certified. The documentation verifier, its mutation harness, and the local certification entry points are present in `tools/` (`verify_contract_graph.py`, `test_verify_contract_graph.py`, `verify.sh`, and `verify.ps1`). Other runtime paths are design targets, not repository contents.
 
 ## Verification
 
@@ -380,7 +381,7 @@ The recommended build sequence is deliberately vertical and evidence-driven:
 8. M123–M125 — Recovery-first autonomous continuity certification, orchestration wiring matrix and end-to-end certification, and long-horizon swarm coordination integrity.
 9. Windows `.exe` release certification follows the runtime gates and is not implied by documentation certification.
 
-Certification vocabulary is explicit: `DOCUMENTATION_CERTIFIED` means the contract graph, identity, and traceability checks pass; `RUNTIME_CERTIFIED` means an executable fixture and runtime evidence pass; and `PRODUCT_COMPLETED` means the user's `GoalContract` completion predicate passes. The word "certified" must not be used without one of these scopes. The verifier's terminal line on a zero-defect run is either `CERTIFICATION: DOCUMENTATION_CERTIFIED` (every check evaluated) or `CERTIFICATION: DOCUMENTATION_CERTIFIED_WITH_RUNTIME_SOURCE_SKIPS` (implementation-facing field coverage was not evaluated because the Rust source is absent — the current state of this specification-only repository; the unevaluated subjects are listed individually). Both exit with code 0; exit code 0 means zero defects, not complete evaluation, and neither status is runtime certification (spec §67.11). The local-certification entry points `tools/verify.sh` and `tools/verify.ps1` additionally emit the terminal line `CERTIFICATION: LOCAL_CERTIFICATION_INCOMPLETE` on this documentation-only tree; that third terminal line comes from the local-certification wrapper, not from the contract-graph verifier, and AGENTS.md §15 names it as the expected terminal status of a clean run.
+Certification vocabulary is explicit: `DOCUMENTATION_CERTIFIED` means the contract graph, identity, and traceability checks pass; `RUNTIME_CERTIFIED` means an executable fixture and runtime evidence pass; and `PRODUCT_COMPLETED` means the user's `GoalContract` completion predicate passes. The word "certified" must not be used without one of these scopes. The verifier's terminal line on a zero-defect run is either `CERTIFICATION: DOCUMENTATION_CERTIFIED` (every check evaluated) or `CERTIFICATION: DOCUMENTATION_CERTIFIED_WITH_RUNTIME_SOURCE_SKIPS` (implementation-facing field coverage was not evaluated because the Rust source is absent from the repository; the unevaluated subjects are listed individually). Both exit with code 0; exit code 0 means zero defects, not complete evaluation, and neither status is runtime certification (spec §67.11). The local-certification entry points `tools/verify.sh` and `tools/verify.ps1` additionally emit the terminal line `CERTIFICATION: LOCAL_CERTIFICATION_INCOMPLETE` on this documentation-only tree; that third terminal line comes from the local-certification wrapper, not from the contract-graph verifier, and AGENTS.md §15 names it as the expected terminal status of a clean run.
 
 This order prevents the project from becoming a superficial chat interface that claims to build apps without durable execution, real runtime observation, or evidence-backed completion. The implementation and certification workflow is local-first and does not depend on GitHub Actions.
 
