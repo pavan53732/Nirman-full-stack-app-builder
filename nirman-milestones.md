@@ -1447,6 +1447,8 @@ M93 establishes `DOCUMENTATION_CERTIFIED` status only. It runs the contract-grap
 
 Any missing edge, duplicate authority, unregistered contract, undeclared extension, authority cycle, clause contradiction, unversioned override, dangling reference, forward break, reverse break, orphan contract, canonical-identity violation, or structure violation is a documentation defect that must be recorded and resolved. No capability may be reported as supported while its required documentation chain is incomplete, and no runtime or product claim may be promoted from this gate alone.
 
+**Note (ADR-269, implementation phase):** M93's certification subject — the contract-graph verifier and its `INDEX.md` regeneration — is archived under `attic/`, so the machine run this milestone describes is no longer part of local certification. The defect classes above remain the review checklist for any contract-level document change, and the milestone becomes runnable again only if the verifier is restored.
+
 ## M94: Agent Reasoning Runtime and Bounded Delegation
 
 Implements build spec §66 and technical architecture §71. This milestone follows M81–M93 and must not begin before the AgentExecutionKernel milestones M65–M80 and the certification milestone M93 have passed their gates. It adds the reasoning cycle that drives the existing kernel loop; it does not introduce a second execution loop.

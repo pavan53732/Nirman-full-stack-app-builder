@@ -8,7 +8,7 @@ Nirman is a **Windows-first desktop application** that lets a user describe an A
 
 ## Read this first if you are an agent
 
-This repository is in the Implementation Phase (ADR-269): the canonical documents are the binding blueprint and the implementation under `crates/` and `host/` is built against them. The committed tree still contains no product implementation, and no capability is certified; a working tree may hold the development sources (a Rust workspace under `crates/`, a WinUI 3 host under `host/`, and Android fixtures under `fixtures/`) that are not certified and raise no capability status. Local certification is `tools/verify.sh` and `tools/verify.ps1` (ADR-204); the documentation verifier and its mutation harness are archived under `attic/` (ADR-269), and this repository does not itself evidence a current certification run.
+This repository is in the Implementation Phase (ADR-269): the canonical documents are the binding blueprint and the implementation under `crates/` and `host/` is built against them. The committed tree carries that Rust workspace, the WinUI 3 host, and the Android fixtures, all covered by the local certification gates (ADR-204); carrying them does not by itself certify any capability, and no capability is certified until its evidence-backed exit gate passes on a matching validation environment. The documentation verifier and its mutation harness are archived under `attic/` (ADR-269), and this repository does not itself evidence a current certification run.
 
 If you are an AI agent operating on this repository, read `AGENTS.md` in full before acting. It is the binding rulebook. In particular:
 
@@ -86,7 +86,7 @@ An earlier working tree held a pre-migration prototype built on React, Vite, Typ
 | Android synthesis, build, preview, and delivery | Specified; no certified implementation |
 | All 28 registered capabilities | `PLANNED` (BS §5.7 registry; §5.6 is the coverage matrix) |
 | Local certification pipeline | Present in tools/ (verify.sh and verify.ps1); certification requires an actual clean run with zero defects — the repository does not itself evidence a run |
-| Local uncommitted development sources | May exist in a working tree (Rust workspace, WinUI 3 host, Android fixtures) but are not part of the repository and are not certified; they raise no capability status |
+| Committed implementation sources | The Rust workspace under `crates/`, the WinUI 3 host under `host/`, and the Android fixtures under `fixtures/` are committed and run through the local certification gates; they do not by themselves certify any capability |
 | Windows `.exe` release | Not produced |
 
 Every row that says "specified" means exactly that: a contract exists and is machine-checkable in principle. It does not mean code exists, compiles, or has been observed to run.
@@ -346,7 +346,7 @@ Host environment, target platform, validation platform, and certification status
 | [`tools/verify.ps1`](tools/verify.ps1) / [`tools/verify.sh`](tools/verify.sh) | Local certification entry point (ADR-204) |
 | [`attic/`](attic/README.md) | Retired documentation-phase tooling, preserved for reference and restorable (ADR-269) |
 
-### Paths referenced by the specification but not yet present
+### Implementation layout
 
 The canonical documents describe a repository layout that implementation now fills. The runtime code lives in `crates/` (Rust workspace) and `host/` (WinUI 3 solution), with fixtures in `fixtures/`; a local working tree may also hold uncommitted copies that are not certified. Local certification is the entry point pair `tools/verify.sh` and `tools/verify.ps1` (ADR-204). The retired documentation verifier and its mutation harness are archived under `attic/` with restoration instructions (ADR-269).
 
@@ -381,7 +381,7 @@ The recommended build sequence is deliberately vertical and evidence-driven:
 8. M123–M125 — Recovery-first autonomous continuity certification, orchestration wiring matrix and end-to-end certification, and long-horizon swarm coordination integrity.
 9. Windows `.exe` release certification follows the runtime gates and is not implied by documentation certification.
 
-Certification vocabulary is explicit: `DOCUMENTATION_CERTIFIED` means the contract graph, identity, and traceability checks pass; `RUNTIME_CERTIFIED` means an executable fixture and runtime evidence pass; and `PRODUCT_COMPLETED` means the user's `GoalContract` completion predicate passes. The word "certified" must not be used without one of these scopes. The verifier's terminal line on a zero-defect run is either `CERTIFICATION: DOCUMENTATION_CERTIFIED` (every check evaluated) or `CERTIFICATION: DOCUMENTATION_CERTIFIED_WITH_RUNTIME_SOURCE_SKIPS` (implementation-facing field coverage was not evaluated because the Rust source is absent from the repository; the unevaluated subjects are listed individually). Both exit with code 0; exit code 0 means zero defects, not complete evaluation, and neither status is runtime certification (spec §67.11). The local-certification entry points `tools/verify.sh` and `tools/verify.ps1` additionally emit the terminal line `CERTIFICATION: LOCAL_CERTIFICATION_INCOMPLETE` on this documentation-only tree; that third terminal line comes from the local-certification wrapper, not from the contract-graph verifier, and AGENTS.md §15 names it as the expected terminal status of a clean run.
+Certification vocabulary is explicit: `DOCUMENTATION_CERTIFIED` was the retired documentation verifier's terminal status and is historical since ADR-269; `RUNTIME_CERTIFIED` means an executable fixture and runtime evidence pass; and `PRODUCT_COMPLETED` means the user's `GoalContract` completion predicate passes. The word "certified" must not be used without one of these scopes. `tools/verify.sh` and `tools/verify.ps1` emit `CERTIFICATION: LOCAL_CERTIFICATION_PASS`, `LOCAL_CERTIFICATION_FAIL`, or `LOCAL_CERTIFICATION_INCOMPLETE`, and none of those three is runtime or product certification.
 
 This order prevents the project from becoming a superficial chat interface that claims to build apps without durable execution, real runtime observation, or evidence-backed completion. The implementation and certification workflow is local-first and does not depend on GitHub Actions.
 
