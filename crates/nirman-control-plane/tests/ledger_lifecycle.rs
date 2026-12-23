@@ -211,9 +211,9 @@ fn the_ledger_schema_is_versioned() {
     // TA §86 — the aggregate, its messages, proposals, task links, rebase
     // records, continuation commits, and task instructions; v10 (M21) adds the
     // approval card's operation kind, policy reason, and owning authority to
-    // the durable approval request. Migrations are additive; no earlier version
-    // is rewritten.
-    assert_eq!(ledger.schema_version().expect("version"), 10);
+    // the durable approval request; v11 adds terminal sessions and sequenced
+    // terminal output. Migrations are additive; no earlier version is rewritten.
+    assert_eq!(ledger.schema_version().expect("version"), 11);
 }
 /// A checkpoint record as the workspace writes it.
 fn checkpoint_body(id: &str, revision: &str, retention: &str) -> serde_json::Value {

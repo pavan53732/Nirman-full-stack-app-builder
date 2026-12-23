@@ -30,6 +30,8 @@ mod replay;
 mod redaction;
 // Startup rehydration and the idempotent execution tick (TA §7.1, §57.4).
 mod runtime;
+// Terminal sessions and sequenced output (BS §76.1, TA §57.7).
+mod terminal_commands;
 // The bounded single-worker agent cycle behind `agent.loop.run`; it hosts a
 // real `NirmanWorker.exe` over a named pipe, so it is a Windows-only path.
 #[cfg(windows)]
@@ -89,6 +91,8 @@ struct State {
     peer_policy: PeerPolicy,
     /// The single-threaded artifact exporter behind `artifact.export`.
     exports: export::ExportService,
+    /// Live terminal sessions and their sequenced output.
+    terminals: terminal_commands::TerminalManager,
 }
 
 /// The per-key idempotency locks.
@@ -300,6 +304,7 @@ fn main() {
         session_id: own.session_id,
         peer_policy: own.peer_policy,
         exports: export::ExportService::new(export_root),
+        terminals: terminal_commands::TerminalManager::default(),
     });
 
     #[cfg(windows)]
@@ -2547,6 +2552,8 @@ enum CommandError {
     Coordination(orchestration::CoordinationError),
     /// The provider settings update was refused or could not run.
     Settings(settings::SettingsError),
+    /// A terminal session command was refused or could not run.
+    Terminal(terminal_commands::TerminalError),
     /// The command kind is registered, but this build does not serve it yet.
     Unavailable(String),
 }
@@ -2657,6 +2664,10 @@ fn execute(
     if kind == "settings.update_provider" {
         return settings::execute(&state.ledger, state.provider.store(), envelope)
             .map_err(CommandError::Settings);
+    }
+    if kind.starts_with("terminal.") {
+        return terminal_commands::execute(&state.ledger, &state.terminals, envelope, kind)
+            .map_err(CommandError::Terminal);
     }
     if ORCHESTRATION_KINDS.contains(&kind) {
         return orchestration::serve(
@@ -3076,6 +3087,22 @@ fn map_error(envelope: &UICommandEnvelope, error: CommandError) -> UIErrorEnvelo
             false,
             format!("{code}: {message}"),
         ),
+        CommandError::Terminal(error) => {
+            let (code, retryable) = match error {
+                terminal_commands::TerminalError::Invalid(_) => {
+                    (UIErrorCode::InvalidPayload, false)
+                }
+                terminal_commands::TerminalError::NotFound(_) => {
+                    (UIErrorCode::InvalidPayload, false)
+                }
+                terminal_commands::TerminalError::Closed(_) => {
+                    (UIErrorCode::InvalidTransition, false)
+                }
+                terminal_commands::TerminalError::Process(_) => (UIErrorCode::Unavailable, true),
+                terminal_commands::TerminalError::Ledger(ledger) => ledger_ui_error(ledger),
+            };
+            (code, retryable, error.to_string())
+        }
         CommandError::Tool(tools::ToolError::Ledger(error)) => {
             let (code, retryable) = ledger_ui_error(error);
             (code, retryable, error.to_string())

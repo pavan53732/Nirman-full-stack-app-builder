@@ -1412,6 +1412,37 @@ impl Ledger {
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
             params![now_epoch() as i64],
         )?;
+        // Schema version 11: durable terminal sessions and sequenced output.
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS terminal_sessions (
+                session_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                shell TEXT NOT NULL,
+                state TEXT NOT NULL,
+                process_id INTEGER,
+                columns INTEGER NOT NULL,
+                rows INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                closed_at INTEGER,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS terminal_sessions_by_project
+                ON terminal_sessions(project_id, created_at);
+            CREATE TABLE IF NOT EXISTS terminal_output (
+                session_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                stream TEXT NOT NULL,
+                text TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, sequence)
+            );
+            "#,
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+            params![now_epoch() as i64],
+        )?;
         migration.commit()?;
         Ok(())
     }
@@ -2795,6 +2826,176 @@ impl Ledger {
         transaction.commit()?;
         Ok(next as u64)
     }
+
+    /// Persist one terminal session row.
+    pub fn save_terminal_session(
+        &self,
+        session: &TerminalSessionRecord,
+    ) -> Result<(), LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let body = serde_json::to_string(session).unwrap_or_else(|_| "{}".to_string());
+        connection.execute(
+            "INSERT INTO terminal_sessions
+             (session_id, project_id, shell, state, process_id, columns, rows, created_at, closed_at, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(session_id) DO UPDATE SET
+               state = excluded.state, process_id = excluded.process_id,
+               columns = excluded.columns, rows = excluded.rows,
+               closed_at = excluded.closed_at, body = excluded.body",
+            params![
+                session.session_id,
+                session.project_id,
+                session.shell,
+                session.state,
+                session.process_id.map(i64::from),
+                i64::from(session.columns),
+                i64::from(session.rows),
+                session.created_at as i64,
+                session.closed_at.map(|value| value as i64),
+                body
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read one terminal session by id.
+    pub fn terminal_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<TerminalSessionRecord>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let mut statement = connection.prepare(
+            "SELECT session_id, project_id, shell, state, process_id, columns, rows,
+                    created_at, closed_at, body
+             FROM terminal_sessions WHERE session_id = ?1",
+        )?;
+        let mut rows = statement.query(params![session_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_terminal_session(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// List a project's terminal sessions, oldest first.
+    pub fn terminal_sessions_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<TerminalSessionRecord>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let mut statement = connection.prepare(
+            "SELECT session_id, project_id, shell, state, process_id, columns, rows,
+                    created_at, closed_at, body
+             FROM terminal_sessions WHERE project_id = ?1 ORDER BY created_at, session_id",
+        )?;
+        let mut rows = statement.query(params![project_id])?;
+        let mut sessions = Vec::new();
+        while let Some(row) = rows.next()? {
+            sessions.push(row_to_terminal_session(row)?);
+        }
+        Ok(sessions)
+    }
+
+    /// Append one sequenced output chunk. A duplicate sequence is ignored.
+    pub fn append_terminal_output(
+        &self,
+        session_id: &str,
+        sequence: u64,
+        stream: &str,
+        text: &str,
+    ) -> Result<(), LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        connection.execute(
+            "INSERT OR IGNORE INTO terminal_output
+             (session_id, sequence, stream, text, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id,
+                sequence as i64,
+                stream,
+                text,
+                now_epoch() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read terminal output after `after_sequence`, in sequence order.
+    pub fn terminal_output_after(
+        &self,
+        session_id: &str,
+        after_sequence: u64,
+    ) -> Result<Vec<TerminalOutputRecord>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let mut statement = connection.prepare(
+            "SELECT session_id, sequence, stream, text FROM terminal_output
+             WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence",
+        )?;
+        let mut rows = statement.query(params![session_id, after_sequence as i64])?;
+        let mut output = Vec::new();
+        while let Some(row) = rows.next()? {
+            output.push(TerminalOutputRecord {
+                session_id: row.get(0)?,
+                sequence: row.get::<_, i64>(1)? as u64,
+                stream: row.get(2)?,
+                text: row.get(3)?,
+            });
+        }
+        Ok(output)
+    }
+}
+
+/// A durable terminal session row (BS §76.1, TA §57.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSessionRecord {
+    /// Session identity.
+    pub session_id: String,
+    /// Owning project.
+    pub project_id: String,
+    /// Shell profile name.
+    pub shell: String,
+    /// `OPEN | CLOSED | FAILED`.
+    pub state: String,
+    /// Child process id while open.
+    pub process_id: Option<u32>,
+    /// Terminal columns.
+    pub columns: u32,
+    /// Terminal rows.
+    pub rows: u32,
+    /// Creation time, epoch seconds.
+    pub created_at: u64,
+    /// Close time, epoch seconds.
+    pub closed_at: Option<u64>,
+}
+
+/// One sequenced terminal output chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutputRecord {
+    /// Session identity.
+    pub session_id: String,
+    /// Strictly increasing sequence within the session.
+    pub sequence: u64,
+    /// `STDOUT | STDERR`.
+    pub stream: String,
+    /// Captured text.
+    pub text: String,
+}
+
+fn row_to_terminal_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<TerminalSessionRecord> {
+    let process_id: Option<i64> = row.get(4)?;
+    let closed_at: Option<i64> = row.get(8)?;
+    Ok(TerminalSessionRecord {
+        session_id: row.get(0)?,
+        project_id: row.get(1)?,
+        shell: row.get(2)?,
+        state: row.get(3)?,
+        process_id: process_id.map(|value| value as u32),
+        columns: row.get::<_, i64>(5)? as u32,
+        rows: row.get::<_, i64>(6)? as u32,
+        created_at: row.get::<_, i64>(7)? as u64,
+        closed_at: closed_at.map(|value| value as u64),
+    })
 }
 
 pub(crate) fn json_encode_error(error: serde_json::Error) -> LedgerError {

@@ -69,7 +69,8 @@ pub use fair_schedule::{
 };
 pub use ledger::{
     CheckpointRecord, EffectEventRecord, EventRecord, KnownGoodEvidence, Ledger, LedgerError,
-    ProjectTaskCounts, SessionRecord, TaskRecord, derive_launch_handshake_digest,
+    ProjectTaskCounts, SessionRecord, TaskRecord, TerminalOutputRecord, TerminalSessionRecord,
+    derive_launch_handshake_digest,
 };
 pub use recovery::{RecoveryAuthority, RecoveryProposal};
 pub use runtime::{

@@ -55,6 +55,7 @@ pub fn disposition(kind: &str) -> Option<CommandDisposition> {
         "agent.loop.run" => served("agent_loop"),
         "worker.task.claim" => served("task_scheduler"),
         kind if kind.starts_with("android.") => served("android_workflow"),
+        kind if kind.starts_with("terminal.") => served("terminal_supervisor"),
         // `decision.resolve` answers a durable approval request through the
         // approval store of BS §26.13; the store — not this handler — decides
         // whether the answer binds the action.
@@ -314,8 +315,8 @@ mod tests {
             .iter()
             .filter(|spec| disposition(spec.kind).expect("registered").is_served())
             .count();
-        assert_eq!(served, 30, "all thirty registered kinds are served");
-        assert_eq!(COMMAND_REGISTRY.len(), 30);
+        assert_eq!(served, 35, "all thirty-five registered kinds are served");
+        assert_eq!(COMMAND_REGISTRY.len(), 35);
     }
 
     #[test]

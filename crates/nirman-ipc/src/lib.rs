@@ -74,10 +74,10 @@ pub struct CommandSpec {
     pub sensitive_fields: &'static [&'static str],
 }
 
-/// The complete registry of thirty canonical command kinds (build spec
+/// The complete registry of thirty-five canonical command kinds (build spec
 /// §76.1). A command outside this list is rejected before a domain transaction
 /// begins.
-pub const COMMAND_REGISTRY: [CommandSpec; 30] = [
+pub const COMMAND_REGISTRY: [CommandSpec; 35] = [
     CommandSpec {
         kind: "project.open",
         request_schema_ref: "UICommandEnvelope",
@@ -880,10 +880,126 @@ pub const COMMAND_REGISTRY: [CommandSpec; 30] = [
         ],
         sensitive_fields: &[],
     },
+    CommandSpec {
+        kind: "terminal.open",
+        request_schema_ref: "UICommandEnvelope",
+        response_schema_ref: "UIResponseEnvelope",
+        required_authority: "Terminal supervisor authority",
+        required_capability: "CAP.WORKSPACE.EXECUTE",
+        project_scope: "PROJECT",
+        domain: TransactionDomain::Local,
+        idempotency_policy: "REQUIRES_IDEMPOTENCY_KEY",
+        timeout_policy: "COMMAND_DEADLINE",
+        cancellation_policy: "CANCELLABLE",
+        emitted_event_types: &["terminal.opened"],
+        projection_effects: "Terminal session projection",
+        error_codes: &[
+            UIErrorCode::SchemaMismatch,
+            UIErrorCode::ProjectScopeRejected,
+            UIErrorCode::UnknownCommand,
+            UIErrorCode::PermissionDenied,
+            UIErrorCode::InvalidPayload,
+            UIErrorCode::Unavailable,
+            UIErrorCode::Internal,
+        ],
+        sensitive_fields: &[],
+    },
+    CommandSpec {
+        kind: "terminal.input",
+        request_schema_ref: "UICommandEnvelope",
+        response_schema_ref: "UIResponseEnvelope",
+        required_authority: "Terminal supervisor authority",
+        required_capability: "CAP.WORKSPACE.EXECUTE",
+        project_scope: "PROJECT",
+        domain: TransactionDomain::Local,
+        idempotency_policy: "REQUIRES_IDEMPOTENCY_KEY",
+        timeout_policy: "COMMAND_DEADLINE",
+        cancellation_policy: "CANCELLABLE",
+        emitted_event_types: &["terminal.input"],
+        projection_effects: "Terminal input acknowledgement projection",
+        error_codes: &[
+            UIErrorCode::SchemaMismatch,
+            UIErrorCode::ProjectScopeRejected,
+            UIErrorCode::PermissionDenied,
+            UIErrorCode::InvalidPayload,
+            UIErrorCode::Unavailable,
+            UIErrorCode::Internal,
+        ],
+        sensitive_fields: &[],
+    },
+    CommandSpec {
+        kind: "terminal.output",
+        request_schema_ref: "UICommandEnvelope",
+        response_schema_ref: "UIResponseEnvelope",
+        required_authority: "Terminal supervisor authority",
+        required_capability: "CAP.WORKSPACE.EXECUTE",
+        project_scope: "PROJECT",
+        domain: TransactionDomain::Local,
+        idempotency_policy: "REQUIRES_IDEMPOTENCY_KEY",
+        timeout_policy: "COMMAND_DEADLINE",
+        cancellation_policy: "CANCELLABLE",
+        emitted_event_types: &["terminal.output"],
+        projection_effects: "Sequenced terminal output projection",
+        error_codes: &[
+            UIErrorCode::SchemaMismatch,
+            UIErrorCode::ProjectScopeRejected,
+            UIErrorCode::PermissionDenied,
+            UIErrorCode::InvalidPayload,
+            UIErrorCode::Unavailable,
+            UIErrorCode::Internal,
+        ],
+        sensitive_fields: &[],
+    },
+    CommandSpec {
+        kind: "terminal.resize",
+        request_schema_ref: "UICommandEnvelope",
+        response_schema_ref: "UIResponseEnvelope",
+        required_authority: "Terminal supervisor authority",
+        required_capability: "CAP.WORKSPACE.EXECUTE",
+        project_scope: "PROJECT",
+        domain: TransactionDomain::Local,
+        idempotency_policy: "REQUIRES_IDEMPOTENCY_KEY",
+        timeout_policy: "COMMAND_DEADLINE",
+        cancellation_policy: "CANCELLABLE",
+        emitted_event_types: &["terminal.resized"],
+        projection_effects: "Terminal geometry projection",
+        error_codes: &[
+            UIErrorCode::SchemaMismatch,
+            UIErrorCode::ProjectScopeRejected,
+            UIErrorCode::PermissionDenied,
+            UIErrorCode::InvalidPayload,
+            UIErrorCode::Unavailable,
+            UIErrorCode::Internal,
+        ],
+        sensitive_fields: &[],
+    },
+    CommandSpec {
+        kind: "terminal.close",
+        request_schema_ref: "UICommandEnvelope",
+        response_schema_ref: "UIResponseEnvelope",
+        required_authority: "Terminal supervisor authority",
+        required_capability: "CAP.WORKSPACE.EXECUTE",
+        project_scope: "PROJECT",
+        domain: TransactionDomain::Local,
+        idempotency_policy: "REQUIRES_IDEMPOTENCY_KEY",
+        timeout_policy: "COMMAND_DEADLINE",
+        cancellation_policy: "CANCELLABLE",
+        emitted_event_types: &["terminal.closed"],
+        projection_effects: "Terminal closed session projection",
+        error_codes: &[
+            UIErrorCode::SchemaMismatch,
+            UIErrorCode::ProjectScopeRejected,
+            UIErrorCode::PermissionDenied,
+            UIErrorCode::InvalidPayload,
+            UIErrorCode::Unavailable,
+            UIErrorCode::Internal,
+        ],
+        sensitive_fields: &[],
+    },
 ];
 
 /// The `UICommandRegistry` mirror required by build spec §76.1 and
-/// technical architecture §57.1: the complete set of thirty canonical
+/// technical architecture §57.1: the complete set of thirty-five canonical
 /// command kinds admitted at the authenticated frontend boundary.
 pub fn command_registry() -> &'static [CommandSpec] {
     &COMMAND_REGISTRY
@@ -1393,11 +1509,11 @@ mod tests {
 
     #[test]
     fn registry_has_thirty_canonical_kinds() {
-        assert_eq!(COMMAND_REGISTRY.len(), 30);
+        assert_eq!(COMMAND_REGISTRY.len(), 35);
         let mut kinds: Vec<_> = COMMAND_REGISTRY.iter().map(|s| s.kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 30, "command kinds must be unique");
+        assert_eq!(kinds.len(), 35, "command kinds must be unique");
     }
 
     #[test]
@@ -1450,7 +1566,7 @@ mod tests {
     fn command_registry_mirrors_the_canonical_registry() {
         let registry = command_registry();
         assert_eq!(registry, COMMAND_REGISTRY.as_slice());
-        assert_eq!(registry.len(), 30);
+        assert_eq!(registry.len(), 35);
         for spec in registry {
             assert_eq!(
                 resolve_command_kind(spec.kind).map(|resolved| resolved.kind),

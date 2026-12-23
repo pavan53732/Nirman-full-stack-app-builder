@@ -20,6 +20,7 @@ pub mod decisions;
 pub mod evidence_projection;
 pub mod orchestration;
 pub mod preview_commands;
+pub mod terminal_commands;
 pub mod worker_commands;
 
 #[cfg(windows)]
