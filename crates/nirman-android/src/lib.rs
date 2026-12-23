@@ -36,6 +36,7 @@ pub mod build_adapter;
 pub mod capability;
 pub mod device;
 pub mod downloader;
+pub mod managed_avd;
 pub mod platform;
 pub mod preflight;
 pub mod profiles;
