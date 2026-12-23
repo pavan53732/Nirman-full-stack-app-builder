@@ -1,6 +1,6 @@
 # Nirman Schemas
 
-This document is the single location of every fenced field-list schema of the Nirman specification (ADR-220). A schema block holds no authority of its own: the **Owner** line names the Build Spec (BS) or Technical Architecture (TA) section that owns the schema, and the block carries that section's precedence. **Contract** names the ContractId of the owning section in the build spec §67.8 registry, or `—` when the section is not a contract authority. **Projected at** lists the other sections that carried this block before the migration; each of them, and the owner, now carries a projection line of the form `> **Schema projection:** ` naming this section. Where the Build Spec and the Technical Architecture both carried a fence for one name, the block below is the merged one: the larger field set, the more specific type annotations, and every comment of the other copy kept in parentheses. A field line ending with `(<document> §x addition; build spec §67.11)` names a field that only the other document's copy carried; it is part of the block, and a field count stated by the owning document (build spec §80.2) refers to the lines without that marker. Field names, types, comments, and the field-count claims of build spec §80.2 are verified against these blocks by `tools/verify_contract_graph.py`. A citation of the form `SCHEMAS §N.k` resolves against this document; a bare `§N` inside a block was qualified with its origin document when the block moved.
+This document is the single location of every fenced field-list schema of the Nirman specification (ADR-220). A schema block holds no authority of its own: the **Owner** line names the Build Spec (BS) or Technical Architecture (TA) section that owns the schema, and the block carries that section's precedence. **Contract** names the ContractId of the owning section in the build spec §67.8 registry, or `—` when the section is not a contract authority. **Projected at** lists the other sections that carried this block before the migration; each of them, and the owner, now carries a projection line of the form `> **Schema projection:** ` naming this section. Where the Build Spec and the Technical Architecture both carried a fence for one name, the block below is the merged one: the larger field set, the more specific type annotations, and every comment of the other copy kept in parentheses. A field line ending with `(<document> §x addition; build spec §67.11)` names a field that only the other document's copy carried; it is part of the block, and a field count stated by the owning document (build spec §80.2) refers to the lines without that marker. Field names, types, comments, and the field-count claims of build spec §80.2 were verified against these blocks by `tools/verify_contract_graph.py`, which is now archived under `attic/` (ADR-269); keeping them in agreement is the implementing agent's responsibility, recorded against the tests that enforce it. A citation of the form `SCHEMAS §N.k` resolves against this document; a bare `§N` inside a block was qualified with its origin document when the block moved.
 
 Group 1 holds schemas owned by the Build Spec in owner-section order; group 2 holds schemas owned by the Technical Architecture; group 3 holds the `CanonicalSchemaRegistry` list (ADR-189). Six numbers in group 1 are reserved and hold no block: the schemas formerly numbered 1.79 and 1.80 are retired local-decision schemas; the schemas formerly numbered 1.83 through 1.86 are Technical-Architecture-owned and now sit at the end of group 2 as `§2.134`–`§2.137`. These gaps remain in place rather than renumbering the blocks that followed them, which would churn citations without changing schema meaning. Group 2 also reserves 2.129, whose local-decision profile schema was retired.
 
@@ -877,7 +877,7 @@ IntegrationBoundaryContract
 - authorityRefs
 - stateProjectionRefs
 - operationRef
-- transactionDomain: local | device | external_effect | none
+- transactionDomain: local | device | local_or_device | external_effect | none
 - correlationId
 - causationId
 - idempotencyKey
@@ -1488,6 +1488,7 @@ TaskNode
 - startedAt: timestamp?
 - completedAt: timestamp?
 - joinPolicy: ALL | ANY | QUORUM | OPTIONAL
+- quorumCount: integer?
 - dependencyFailurePolicy: PROPAGATE | ISOLATE | ESCALATE
 - deliveryAttemptPolicy: integer (1-8; default 3)
 - planRevision
@@ -4275,7 +4276,7 @@ OrchestrationWiringMatrix
 - protocolVersion: string
 - adapterOrBridgeRef: string (adapter/bridge reference)
 - boundaryVersion: string (explicit boundary version)
-- transactionDomain: local | device | external_effect | none
+- transactionDomain: local | device | local_or_device | external_effect | none
 - permissionProfileRef: string (permission profile reference)
 - lifecyclePolicyRef: string (lifecycle policy reference)
 - timeoutPolicy: string (timeout policy reference)

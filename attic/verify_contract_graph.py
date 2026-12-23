@@ -1645,7 +1645,7 @@ def check_semantic_documentation(docs, R, D, root="."):
                       f"README says {token!r}: Nirman stops on recurring failure after materially different repairs, not on a count (ADR-218)")
         if "28 canonical command kinds" in readme:
             D.add("semantic documentation", "command registry cardinality",
-                  "README states 28 canonical command kinds; §76.1 registers twenty-nine including conversation.continue")
+                  "README states 28 canonical command kinds; §76.1 registers thirty including conversation.continue and decision.resolve")
         # README's capability count is a projection of the parsed §5.7 registry,
         # never a hand-maintained number: every "N registered capabilities"
         # phrase must equal the registry size, and the "all PLANNED" claim must
@@ -4409,19 +4409,19 @@ def check_semantic_documentation(docs, R, D, root="."):
     # the number of canonical rows; aliases are not registry entries.
     reg = bs.split("### 76.1 UICommandRegistry", 1)[-1].split("### 76.2", 1)[0]
     rows = re.findall(r"^\| `([a-z_.]+)` \|", reg, re.M)
-    if rows and len(rows) != 29:
+    if rows and len(rows) != 30:
         D.add("semantic documentation", "command registry cardinality",
-              f"§76.1 lists {len(rows)} canonical command kinds; the documented count is twenty-nine")
-    if "complete set of twenty-nine canonical command kinds" not in reg:
+              f"§76.1 lists {len(rows)} canonical command kinds; the documented count is thirty")
+    if "complete set of thirty canonical command kinds" not in reg:
         D.add("semantic documentation", "command registry cardinality",
-              "§76.1 must state the complete set of twenty-nine canonical command kinds and that UI aliases add no registry entries")
+              "§76.1 must state the complete set of thirty canonical command kinds and that UI aliases add no registry entries")
     if "conversation.continue" not in rows:
         D.add("semantic documentation", "command registry cardinality",
               "§76.1 must register `conversation.continue`: the §82.1 Continue operation has no other UI entry")
     if "| `nirman-ipc` |" not in ta or "| `nirman-domain` |" not in ta:
         D.add("semantic documentation", "crate layout",
               "TA §57.1 must define the Cargo workspace crate table naming nirman-domain and nirman-ipc (BS §76.1 cites nirman-ipc)")
-    for token in ("thirty command kinds", "twenty-eight canonical command kinds"):
+    for token in ("thirty-one command kinds", "twenty-eight canonical command kinds"):
         if token in bs:
             D.add("semantic documentation", "command registry cardinality", f"stale count '{token}' in build spec")
     # Migration residue and scope wording (ADR-108 stack, ADR-207 cloud-only, ADR-210 emulator).
@@ -5308,6 +5308,12 @@ def check_orchestration_hardening(docs, D):
         ("schemas",
          "- quorumCount\n- joinPolicy: ALL | ANY | QUORUM(n) | OPTIONAL\n- joinRevision",
          "nirman-schemas.md §2.121: JoinBarrierState lost quorum/join-revision fields"),
+        ("schemas",
+         "- joinPolicy: ALL | ANY | QUORUM | OPTIONAL\n- quorumCount: integer?",
+         "nirman-schemas.md §1.60: TaskNode lost its node-level QUORUM threshold (ADR-268)"),
+        ("bs",
+         "TaskNode.quorumCount is the node-level quorum threshold and is REQUIRED when `TaskNode.joinPolicy` is `QUORUM`",
+         "build spec §80.5.4: the node-level QUORUM threshold rule is gone (ADR-268)"),
         ("ta",
          "Delivery is at-least-once with idempotent authoritative application; the fabric makes no end-to-end exactly-once claim.",
          "technical architecture §57.11.2: the at-least-once + idempotent-apply guarantee is gone"),

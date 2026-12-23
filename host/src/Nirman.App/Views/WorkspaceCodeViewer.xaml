@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The read-only code and diff viewer (workspace §6): a Cascadia Code surface
+  with tabular line numbers, an in-file find, and an explicit banner for files
+  that can hold credentials (build spec §4.5). It never writes and never sends
+  file content anywhere.
+-->
+<UserControl
+    x:Class="Nirman.App.Views.WorkspaceCodeViewer"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    AutomationProperties.Name="File viewer">
+
+    <Grid RowSpacing="6">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock
+                x:Name="PathText"
+                Style="{StaticResource NirmanMonoStyle}"
+                TextTrimming="CharacterEllipsis"
+                Text="No file selected"
+                AutomationProperties.LiveSetting="Polite" />
+            <TextBlock
+                x:Name="MetaText"
+                Grid.Column="1"
+                VerticalAlignment="Center"
+                Style="{StaticResource NirmanMonoMetaStyle}" />
+        </Grid>
+
+        <Border
+            x:Name="WarningBanner"
+            Grid.Row="1"
+            Padding="8,6"
+            Background="{ThemeResource NirmanWarningBgBrush}"
+            BorderBrush="{ThemeResource NirmanWarningBorderBrush}"
+            BorderThickness="1"
+            CornerRadius="{StaticResource NirmanRadiusControl}"
+            Visibility="Collapsed"
+            AutomationProperties.LiveSetting="Polite">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon
+                    FontFamily="{StaticResource NirmanFontIcons}"
+                    FontSize="12"
+                    Foreground="{ThemeResource NirmanWarningFgBrush}"
+                    Glyph="&#xE7BA;" />
+                <TextBlock
+                    x:Name="WarningText"
+                    Foreground="{ThemeResource NirmanWarningFgBrush}"
+                    Style="{StaticResource NirmanCaptionStyle}" />
+            </StackPanel>
+        </Border>
+
+        <Grid Grid.Row="2" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBox
+                x:Name="FindBox"
+                PlaceholderText="Find in file"
+                TextChanged="OnFindTextChanged"
+                AutomationProperties.Name="Find in the open file" />
+            <Button
+                x:Name="FindNextButton"
+                Grid.Column="1"
+                Content="Find next"
+                Click="OnFindNextClicked"
+                Style="{StaticResource NirmanSubtleButtonStyle}"
+                AutomationProperties.Name="Find the next match" />
+            <TextBlock
+                x:Name="FindCountText"
+                Grid.Column="2"
+                MinWidth="64"
+                VerticalAlignment="Center"
+                Style="{StaticResource NirmanMonoMetaStyle}"
+                Text="No matches" />
+        </Grid>
+
+        <Border
+            Grid.Row="3"
+            Background="{ThemeResource NirmanCodeGutterBgBrush}"
+            BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+            BorderThickness="1"
+            CornerRadius="{StaticResource NirmanRadiusControl}">
+            <Grid>
+                <ScrollViewer
+                    x:Name="LineScroller"
+                    HorizontalScrollBarVisibility="Auto"
+                    HorizontalScrollMode="Auto"
+                    VerticalScrollBarVisibility="Auto"
+                    VerticalScrollMode="Auto"
+                    ZoomMode="Disabled">
+                    <StackPanel x:Name="LineStack" Padding="0,4,8,8" />
+                </ScrollViewer>
+                <TextBlock
+                    x:Name="EmptyText"
+                    Margin="12"
+                    Style="{StaticResource NirmanCaptionStyle}"
+                    TextWrapping="Wrap"
+                    VerticalAlignment="Top"
+                    Text="Select a file in the Files rail to inspect it. The viewer is read-only." />
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

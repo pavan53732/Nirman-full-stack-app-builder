@@ -1,0 +1,2089 @@
+//! `preview.start`, `preview.stop`, and `preview.promote`: the durable preview
+//! session behind the device-domain command family (build spec §76.1, §69.4,
+//! §69.8; technical architecture §73.3–§73.7).
+//!
+//! Every preview command drives one [`PreviewCoordinator`] — the sole service
+//! the technical architecture lets sequence a preview — through the TA §73.4
+//! state machine, and every mutation is committed as a durable event before the
+//! response returns. The coordinator is a value, not a record, so the durable
+//! thing this module owns is the *session registry*: for each project and task,
+//! the preview revision identity, the launch identity, the pipeline stage, the
+//! authority state, the reconnect cursor, and the last-known-good record. A
+//! restart rebuilds the coordinator from that record by replaying the
+//! coordinator's own legal transitions, so a restored session is never a
+//! fabricated one: a stage the state machine cannot reach from the recorded
+//! identity is a corrupt record, not a shortcut.
+//!
+//! Two facts are deliberately not inputs:
+//!
+//! - *the managed emulator session* is read from the durable device-session
+//!   records the device authority writes (TA §73.12), never from the caller.
+//!   This build registers no session, so `preview.start` refuses with the typed
+//!   capability error of BS §79.1 rather than pretending a preview is running;
+//! - *the evidence a promotion rests on* is read from the durable evidence
+//!   projection (see `crate::evidence_projection`), never from the caller. The
+//!   promotion gate alone decides, and a candidate that is not current against
+//!   the committed launch is refused before the gate is asked.
+
+use std::collections::VecDeque;
+
+use nirman_control_plane::{Ledger, LedgerError};
+use nirman_domain::ids::{CheckpointId, EvidenceId, PreviewId};
+use nirman_preview::{
+    CandidateCurrentness, CandidateIdentity, CandidatePromotion, FrameBinding, LaunchLifecycle,
+    LaunchRefusal, LaunchSession, PreviewAuthorityState, PreviewCoordinator, PreviewLabel,
+    PreviewRequest, PreviewStage, PromotionAttempt, PromotionBlockers, PromotionCandidate,
+    PromotionEvidenceKind, RequiredEvidenceProfile,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::evidence_projection::{EvidenceProjectionError, evidence_graph};
+use crate::orchestration::{
+    CoordinationError, now_epoch_seconds, optional_number, optional_text, text, text_list,
+};
+
+/// The event a started preview commits (BS §76.1 registry).
+pub const PREVIEW_START_EVENT: &str = "event.preview_start";
+/// The event a stopped preview commits.
+pub const PREVIEW_STOP_EVENT: &str = "event.preview_stop";
+/// The event a promotion decision commits.
+pub const PREVIEW_PROMOTE_EVENT: &str = "event.preview_promote";
+/// The event one observed device-pipeline stage commits.
+pub const PREVIEW_OBSERVATION_EVENT: &str = "event.preview_observation";
+/// The event the device authority commits when a managed emulator session
+/// becomes available (TA §73.12).
+pub const DEVICE_SESSION_STARTED_EVENT: &str = "device.session_started";
+/// The event the device authority commits when that session ends.
+pub const DEVICE_SESSION_ENDED_EVENT: &str = "device.session_ended";
+
+/// A durable managed-emulator session (the `DeviceSession` of TA §73.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedDeviceSession {
+    /// Owning project.
+    pub project_id: String,
+    /// The emulator device identity.
+    pub device_id: String,
+    /// The emulator session identity.
+    pub emulator_session_id: String,
+    /// The Android API level the image runs.
+    pub api_level: u32,
+    /// Session start, epoch seconds.
+    pub started_at: u64,
+    /// Session end, epoch seconds, once the session ended.
+    pub ended_at: Option<u64>,
+}
+
+impl ManagedDeviceSession {
+    /// Whether the session is still live at `now`.
+    #[must_use]
+    pub fn is_live_at(&self, now: u64) -> bool {
+        self.ended_at.is_none_or(|ended_at| ended_at > now)
+    }
+}
+
+/// Record a managed emulator session the device authority opened.
+pub fn record_managed_device_session(
+    ledger: &Ledger,
+    session: &ManagedDeviceSession,
+) -> Result<u64, LedgerError> {
+    ledger.record_event(
+        &session.project_id,
+        DEVICE_SESSION_STARTED_EVENT,
+        None,
+        serde_json::to_value(session).unwrap_or(Value::Null),
+    )
+}
+
+/// Record that a managed emulator session ended.
+///
+/// The session identity stays durable; only its liveness changes, so a preview
+/// bound to it becomes stale rather than unaccounted for.
+pub fn end_managed_device_session(
+    ledger: &Ledger,
+    project_id: &str,
+    emulator_session_id: &str,
+    ended_at: u64,
+) -> Result<u64, LedgerError> {
+    ledger.record_event(
+        project_id,
+        DEVICE_SESSION_ENDED_EVENT,
+        None,
+        json!({
+            "projectId": project_id,
+            "emulatorSessionId": emulator_session_id,
+            "endedAt": ended_at,
+        }),
+    )
+}
+
+/// Every managed emulator session the project recorded, in open order.
+pub fn managed_device_sessions(
+    ledger: &Ledger,
+    project_id: &str,
+) -> Result<Vec<ManagedDeviceSession>, LedgerError> {
+    let mut sessions: Vec<ManagedDeviceSession> = Vec::new();
+    for event in ledger.events_after(project_id, 0)? {
+        match event.event_type.as_str() {
+            DEVICE_SESSION_STARTED_EVENT => {
+                if let Ok(session) = serde_json::from_value::<ManagedDeviceSession>(event.payload) {
+                    sessions.push(session);
+                }
+            }
+            DEVICE_SESSION_ENDED_EVENT => {
+                let Some(emulator_session_id) = event
+                    .payload
+                    .get("emulatorSessionId")
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let ended_at = event
+                    .payload
+                    .get("endedAt")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(event.recorded_at);
+                for session in &mut sessions {
+                    if session.emulator_session_id == emulator_session_id
+                        && session.ended_at.is_none()
+                    {
+                        session.ended_at = Some(ended_at);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(sessions)
+}
+
+/// The live managed emulator session a preview may target, if one exists.
+///
+/// A caller that names a device must name the managed one; a session the device
+/// authority never recorded cannot be previewed on.
+pub fn live_managed_device_session(
+    ledger: &Ledger,
+    project_id: &str,
+    device_id: Option<&str>,
+    now: u64,
+) -> Result<Option<ManagedDeviceSession>, LedgerError> {
+    Ok(managed_device_sessions(ledger, project_id)?
+        .into_iter()
+        .find(|session| {
+            session.is_live_at(now) && device_id.is_none_or(|device| session.device_id == device)
+        }))
+}
+
+/// The frame binding of one launch, in the transport's identity field order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredBinding {
+    /// The project revision the frames were produced from.
+    pub project_revision_id: String,
+    /// The preview revision the frames belong to.
+    pub preview_revision_id: String,
+    /// The built artifact fingerprint.
+    pub artifact_fingerprint: String,
+    /// The emulator device identity.
+    pub device_id: String,
+    /// The emulator session identity.
+    pub emulator_session_id: String,
+    /// The observed device state fingerprint.
+    pub device_state_fingerprint: String,
+    /// The observed application state fingerprint.
+    pub application_state_fingerprint: String,
+    /// The runtime observation the frames support.
+    pub runtime_observation_id: String,
+    /// The render transport generation.
+    pub render_transport_generation: u64,
+    /// The interaction the frame answers, when it answers one.
+    pub interaction_causality_id: Option<String>,
+}
+
+impl StoredBinding {
+    /// The transport binding this record describes.
+    #[must_use]
+    pub fn to_binding(&self) -> FrameBinding {
+        FrameBinding {
+            project_revision_id: self.project_revision_id.clone(),
+            preview_revision_id: self.preview_revision_id.clone(),
+            artifact_fingerprint: self.artifact_fingerprint.clone(),
+            device_id: self.device_id.clone(),
+            emulator_session_id: self.emulator_session_id.clone(),
+            device_state_fingerprint: self.device_state_fingerprint.clone(),
+            application_state_fingerprint: self.application_state_fingerprint.clone(),
+            runtime_observation_id: self.runtime_observation_id.clone(),
+            render_transport_generation: self.render_transport_generation,
+            interaction_causality_id: self.interaction_causality_id.clone(),
+        }
+    }
+
+    /// The durable form of a transport binding.
+    #[must_use]
+    pub fn from_binding(binding: &FrameBinding) -> Self {
+        Self {
+            project_revision_id: binding.project_revision_id.clone(),
+            preview_revision_id: binding.preview_revision_id.clone(),
+            artifact_fingerprint: binding.artifact_fingerprint.clone(),
+            device_id: binding.device_id.clone(),
+            emulator_session_id: binding.emulator_session_id.clone(),
+            device_state_fingerprint: binding.device_state_fingerprint.clone(),
+            application_state_fingerprint: binding.application_state_fingerprint.clone(),
+            runtime_observation_id: binding.runtime_observation_id.clone(),
+            render_transport_generation: binding.render_transport_generation,
+            interaction_causality_id: binding.interaction_causality_id.clone(),
+        }
+    }
+}
+
+/// The durable identity of the launch a session is running
+/// (`nirman-schemas.md` §2.136).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredLaunch {
+    /// `launchSessionId`.
+    pub launch_session_id: String,
+    /// `previewRevisionId`.
+    pub preview_revision_id: String,
+    /// `projectRevisionId`.
+    pub project_revision_id: String,
+    /// `artifactId`.
+    pub artifact_id: String,
+    /// `artifactFingerprint`.
+    pub artifact_fingerprint: String,
+    /// `emulatorSessionId`.
+    pub emulator_session_id: String,
+    /// `deviceId`.
+    pub device_id: String,
+    /// `applicationProcessId`.
+    pub application_process_id: String,
+    /// `deviceSessionId`.
+    pub device_session_id: String,
+    /// `externalEffectId`.
+    pub external_effect_id: String,
+    /// `startedAt`, epoch milliseconds.
+    pub started_at: u64,
+    /// `committedAt`, epoch milliseconds, once the launch effect committed.
+    pub committed_at: Option<u64>,
+    /// The coordinator's launch lifecycle token.
+    pub lifecycle: String,
+    /// The runtime observation the launch's frames must support.
+    pub runtime_observation_id: Option<String>,
+    /// The frame binding of this launch.
+    pub binding: StoredBinding,
+}
+
+impl StoredLaunch {
+    /// The canonical launch identity, without its commit.
+    #[must_use]
+    pub fn to_session(&self) -> LaunchSession {
+        LaunchSession {
+            launch_session_id: self.launch_session_id.clone(),
+            preview_revision_id: self.preview_revision_id.clone(),
+            project_revision_id: self.project_revision_id.clone(),
+            artifact_id: self.artifact_id.clone(),
+            artifact_fingerprint: self.artifact_fingerprint.clone(),
+            emulator_session_id: self.emulator_session_id.clone(),
+            device_id: self.device_id.clone(),
+            application_process_id: self.application_process_id.clone(),
+            device_session_id: self.device_session_id.clone(),
+            external_effect_id: self.external_effect_id.clone(),
+            started_at: self.started_at,
+            committed_at: None,
+        }
+    }
+
+    /// The launch lifecycle token of this record.
+    #[must_use]
+    pub fn lifecycle(&self) -> Option<LaunchLifecycle> {
+        match self.lifecycle.as_str() {
+            "STARTING" => Some(LaunchLifecycle::Starting),
+            "COMMITTED" => Some(LaunchLifecycle::Committed),
+            "STOPPED" => Some(LaunchLifecycle::Stopped),
+            _ => None,
+        }
+    }
+}
+
+/// The durable last-known-good preview (technical architecture §73.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredLastKnownGood {
+    /// The promoted preview revision.
+    pub preview_revision_id: String,
+    /// The checkpoint it was built from.
+    pub checkpoint_id: String,
+    /// The promoted artifact fingerprint.
+    pub artifact_fingerprint: String,
+    /// The emulator device identity.
+    pub device_id: String,
+    /// The emulator session identity.
+    pub emulator_session_id: String,
+    /// The evidence that supported the promotion.
+    pub evidence_ids: Vec<String>,
+    /// The frame binding of the promoted revision.
+    pub binding: StoredBinding,
+    /// The durable event sequence that recorded the promotion.
+    pub recorded_event_sequence: u64,
+    /// The projection revision at capture.
+    pub recorded_projection_revision: u64,
+}
+
+impl StoredLastKnownGood {
+    /// The last-known-good record this identity describes.
+    #[must_use]
+    pub fn to_last_known_good(&self) -> nirman_preview::LastKnownGoodPreview {
+        nirman_preview::LastKnownGoodPreview {
+            preview_revision_id: self.preview_revision_id.clone(),
+            checkpoint_id: self.checkpoint_id.clone(),
+            artifact_fingerprint: self.artifact_fingerprint.clone(),
+            device_id: self.device_id.clone(),
+            emulator_session_id: self.emulator_session_id.clone(),
+            evidence_ids: self
+                .evidence_ids
+                .iter()
+                .map(|id| EvidenceId::new(id.clone()))
+                .collect(),
+            truth: nirman_preview::PreviewLabel::Verified,
+            binding: self.binding.to_binding(),
+            recorded_event_sequence: self.recorded_event_sequence,
+            recorded_projection_revision: self.recorded_projection_revision,
+        }
+    }
+}
+
+/// The accepted preview request of one session, in the canonical
+/// `PreviewRequest` field list (`nirman-schemas.md` §2.63).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPreviewRequest {
+    /// `requestId`.
+    pub request_id: String,
+    /// `projectId`.
+    pub project_id: String,
+    /// `taskId`.
+    pub task_id: String,
+    /// `projectRevisionId`.
+    pub project_revision_id: String,
+    /// `checkpointId`.
+    pub checkpoint_id: String,
+    /// `buildIdentity`.
+    pub build_identity: String,
+    /// `buildVariant`.
+    pub build_variant: String,
+    /// `sourceFingerprint`.
+    pub source_fingerprint: String,
+    /// `assetManifestVersion`.
+    pub asset_manifest_version: String,
+    /// `technologyPlanVersion`.
+    pub technology_plan_version: String,
+    /// `deviceId`.
+    pub device_id: String,
+    /// `androidApiLevel`.
+    pub android_api_level: u32,
+    /// `contractVersion`.
+    pub contract_version: String,
+    /// `requestedMode`.
+    pub requested_mode: String,
+    /// `selectedLanguage`.
+    pub selected_language: String,
+    /// `selectedUiFramework`.
+    pub selected_ui_framework: String,
+    /// `workspaceRoot`.
+    pub workspace_root: String,
+    /// `changedPaths`.
+    pub changed_paths: Vec<String>,
+    /// `requiredEvidenceKinds`.
+    pub required_evidence_kinds: Vec<String>,
+    /// `policyDecisionId`.
+    pub policy_decision_id: String,
+    /// `schemaVersion`.
+    pub schema_version: u32,
+}
+
+impl StoredPreviewRequest {
+    /// The coordinator's request record.
+    #[must_use]
+    pub fn to_request(&self) -> PreviewRequest {
+        PreviewRequest {
+            android_api_level: self.android_api_level,
+            asset_manifest_version: self.asset_manifest_version.clone(),
+            build_identity: self.build_identity.clone(),
+            build_variant: self.build_variant.clone(),
+            changed_paths: self.changed_paths.clone(),
+            checkpoint_id: self.checkpoint_id.clone(),
+            contract_version: self.contract_version.clone(),
+            device_id: self.device_id.clone(),
+            policy_decision_id: self.policy_decision_id.clone(),
+            project_id: self.project_id.clone(),
+            project_revision_id: self.project_revision_id.clone(),
+            request_id: self.request_id.clone(),
+            requested_mode: self.requested_mode.clone(),
+            required_evidence_kinds: self.required_evidence_kinds.clone(),
+            schema_version: self.schema_version,
+            selected_language: self.selected_language.clone(),
+            selected_ui_framework: self.selected_ui_framework.clone(),
+            source_fingerprint: self.source_fingerprint.clone(),
+            task_id: self.task_id.clone(),
+            technology_plan_version: self.technology_plan_version.clone(),
+            workspace_root: self.workspace_root.clone(),
+        }
+    }
+}
+
+/// The durable state of one task's preview session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSessionRecord {
+    /// Owning project.
+    pub project_id: String,
+    /// The task the preview belongs to.
+    pub task_id: String,
+    /// The preview revision identity.
+    pub preview_revision_id: String,
+    /// The accepted preview request.
+    pub request: StoredPreviewRequest,
+    /// The artifact identity the revision was built into.
+    pub artifact_id: String,
+    /// The artifact fingerprint.
+    pub artifact_fingerprint: String,
+    /// The declared Android profile the candidate is validated against.
+    pub android_profile: String,
+    /// The selected toolchain lock.
+    pub toolchain_lock_id: String,
+    /// The managed device the preview targets.
+    pub device_id: String,
+    /// The managed emulator session identity.
+    pub emulator_session_id: String,
+    /// The TA §73.4 pipeline stage token.
+    pub stage: String,
+    /// The `previewAuthorityState` token of that stage.
+    pub authority_state: Option<String>,
+    /// The launch identity, once a launch began.
+    pub launch: Option<StoredLaunch>,
+    /// The transport generation rolled for the current launch.
+    pub transport_generation: u64,
+    /// The durable reconnect cursor the session holds.
+    pub cursor: u64,
+    /// The durable last-known-good record, once a promotion passed.
+    pub last_known_good: Option<StoredLastKnownGood>,
+    /// The reason the revision was invalidated, when it was.
+    pub invalidated_reason: Option<String>,
+    /// The last update, epoch seconds.
+    pub updated_at: u64,
+}
+
+impl PreviewSessionRecord {
+    /// The candidate identity a promotion is assessed against (TA §73.5.1).
+    #[must_use]
+    pub fn candidate_identity(&self) -> CandidateIdentity {
+        CandidateIdentity {
+            preview_revision_id: self.preview_revision_id.clone(),
+            project_revision_id: self.request.project_revision_id.clone(),
+            source_fingerprint: self.request.source_fingerprint.clone(),
+            asset_manifest_fingerprint: self.request.asset_manifest_version.clone(),
+            toolchain_lock_id: self.toolchain_lock_id.clone(),
+            checkpoint_id: self.request.checkpoint_id.clone(),
+            artifact_fingerprint: self.artifact_fingerprint.clone(),
+            device_id: self.device_id.clone(),
+            emulator_session_id: self.emulator_session_id.clone(),
+            android_profile: self.android_profile.clone(),
+        }
+    }
+
+    /// The promotion candidate this session describes.
+    #[must_use]
+    pub fn promotion_candidate(&self) -> PromotionCandidate {
+        PromotionCandidate::new(
+            PreviewId::new(self.preview_revision_id.clone()),
+            CheckpointId::new(self.request.checkpoint_id.clone()),
+            self.device_id.clone(),
+            self.emulator_session_id.clone(),
+        )
+        .with_project_revision_id(self.request.project_revision_id.clone())
+        .with_artifact_fingerprint(self.artifact_fingerprint.clone())
+    }
+
+    /// The pipeline stage of this session.
+    #[must_use]
+    pub fn pipeline_stage(&self) -> Option<PreviewStage> {
+        parse_stage(&self.stage)
+    }
+
+    /// The preview projection this session contributes to the preview
+    /// projection (TA §81.1, `nirman-schemas.md` §1.38).
+    ///
+    /// Every member is a value the durable record holds or the restored
+    /// coordinator reports: nothing is computed for display. The accepted
+    /// preview identity is carried flat — the twelve identity fields a
+    /// `preview.start` or a `preview.promote` binds, the authority state, and
+    /// the truth label — so a projection fed from the committed event can bind
+    /// the next command without re-reading the session record.
+    #[must_use]
+    pub fn view(&self, truth: PreviewLabel) -> Value {
+        json!({
+            "taskId": self.task_id,
+            "previewId": self.preview_revision_id,
+            "previewRevisionId": self.preview_revision_id,
+            "requestId": self.request.request_id,
+            "projectRevisionId": self.request.project_revision_id,
+            "checkpointId": self.request.checkpoint_id,
+            "sourceFingerprint": self.request.source_fingerprint,
+            "assetManifestVersion": self.request.asset_manifest_version,
+            "technologyPlanVersion": self.request.technology_plan_version,
+            "androidProfile": self.android_profile,
+            "buildIdentity": self.request.build_identity,
+            "buildVariant": self.request.build_variant,
+            "androidApiLevel": self.request.android_api_level,
+            "toolchainLockId": self.toolchain_lock_id,
+            "artifactId": self.artifact_id,
+            "artifactFingerprint": self.artifact_fingerprint,
+            "deviceId": self.device_id,
+            "emulatorSessionId": self.emulator_session_id,
+            "stage": self.stage,
+            "previewAuthorityState": self.authority_state,
+            "authorityState": self.authority_state,
+            "truthLabel": truth_token(truth),
+            "launch": self.launch.as_ref().map(|launch| json!({
+                "launchSessionId": launch.launch_session_id,
+                "lifecycle": launch.lifecycle,
+                "committedAt": launch.committed_at,
+                "applicationProcessId": launch.application_process_id,
+                "runtimeObservationId": launch.runtime_observation_id,
+            })),
+            "transportGeneration": self.transport_generation,
+            "cursor": self.cursor,
+            "lastKnownGood": self.last_known_good.as_ref().map(|record| json!({
+                "previewRevisionId": record.preview_revision_id,
+                "checkpointId": record.checkpoint_id,
+                "artifactFingerprint": record.artifact_fingerprint,
+                "deviceId": record.device_id,
+                "emulatorSessionId": record.emulator_session_id,
+                "evidenceIds": record.evidence_ids,
+                "recordedEventSequence": record.recorded_event_sequence,
+                "recordedProjectionRevision": record.recorded_projection_revision,
+            })),
+            "lastKnownGoodPreviewRevisionId": self
+                .last_known_good
+                .as_ref()
+                .map(|record| record.preview_revision_id.clone()),
+            "evidenceIds": self
+                .last_known_good
+                .as_ref()
+                .map(|record| record.evidence_ids.clone())
+                .unwrap_or_default(),
+            "invalidatedReason": self.invalidated_reason,
+            "updatedAt": self.updated_at,
+        })
+    }
+}
+
+/// The durable session of one task, replayed from its committed events.
+pub fn preview_session(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+) -> Result<Option<PreviewSessionRecord>, LedgerError> {
+    let mut session: Option<PreviewSessionRecord> = None;
+    for event in ledger.events_after(project_id, 0)? {
+        if !matches!(
+            event.event_type.as_str(),
+            PREVIEW_START_EVENT
+                | PREVIEW_STOP_EVENT
+                | PREVIEW_PROMOTE_EVENT
+                | PREVIEW_OBSERVATION_EVENT
+        ) {
+            continue;
+        }
+        let Some(record) = event.payload.get("session") else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_value::<PreviewSessionRecord>(record.clone()) else {
+            continue;
+        };
+        if record.project_id == project_id && record.task_id == task_id {
+            session = Some(record);
+        }
+    }
+    Ok(session)
+}
+
+/// Serve `preview.start` (BS §76.1, TA §73.3).
+pub fn start(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+) -> Result<Value, CoordinationError> {
+    start_at(ledger, project_id, payload, now_epoch_seconds())
+}
+
+/// Serve `preview.start` at `now` (epoch seconds).
+pub fn start_at(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+    now: u64,
+) -> Result<Value, CoordinationError> {
+    let task_id = text(payload, "taskId")?.to_owned();
+    let preview_revision_id = text(payload, "previewRevisionId")?.to_owned();
+    let request_id = text(payload, "requestId")?.to_owned();
+    let project_revision_id = text(payload, "projectRevisionId")?.to_owned();
+    let checkpoint_id = text(payload, "checkpointId")?.to_owned();
+    let source_fingerprint = text(payload, "sourceFingerprint")?.to_owned();
+    let asset_manifest_version = text(payload, "assetManifestVersion")?.to_owned();
+    let technology_plan_version = text(payload, "technologyPlanVersion")?.to_owned();
+    let android_profile = text(payload, "androidProfile")?.to_owned();
+    let artifact_id = text(payload, "artifactId")?.to_owned();
+    let artifact_fingerprint = text(payload, "artifactFingerprint")?.to_owned();
+    let build_identity = text(payload, "buildIdentity")?.to_owned();
+
+    if let Some(existing) = preview_session(ledger, project_id, &task_id)?
+        && !restartable(existing.pipeline_stage())
+    {
+        return Err(CoordinationError::Conflict {
+            code: "PREVIEW_ALREADY_ACTIVE",
+            message: format!(
+                "task '{task_id}' already has preview '{}' at {}, so a second preview cannot start on it",
+                existing.preview_revision_id, existing.stage
+            ),
+        });
+    }
+
+    // The preview targets the managed emulator the device authority recorded.
+    // With no such session this host cannot run a preview, and a false success
+    // would present a preview that does not exist (BS §79.1).
+    let device_id = optional_text(payload, "deviceId");
+    let session = live_managed_device_session(ledger, project_id, device_id, now)?.ok_or_else(
+        || CoordinationError::Capability {
+            code: "NO_MANAGED_EMULATOR",
+            message: match device_id {
+                Some(device) => format!(
+                    "the host has no live managed Android emulator session for device '{device}'"
+                ),
+                None => "the host has no live managed Android emulator session".to_owned(),
+            },
+        },
+    )?;
+    if session.emulator_session_id.trim().is_empty() {
+        return Err(CoordinationError::Capability {
+            code: "NO_MANAGED_EMULATOR",
+            message: "the recorded managed emulator session has no session identity".to_owned(),
+        });
+    }
+
+    let request = StoredPreviewRequest {
+        request_id: request_id.clone(),
+        project_id: project_id.to_owned(),
+        task_id: task_id.clone(),
+        project_revision_id,
+        checkpoint_id,
+        build_identity,
+        build_variant: optional_text(payload, "buildVariant")
+            .unwrap_or("debug")
+            .to_owned(),
+        source_fingerprint,
+        asset_manifest_version,
+        technology_plan_version: technology_plan_version.clone(),
+        device_id: session.device_id.clone(),
+        android_api_level: optional_number(payload, "androidApiLevel")
+            .unwrap_or(u64::from(session.api_level))
+            .try_into()
+            .unwrap_or(session.api_level),
+        contract_version: optional_text(payload, "contractVersion")
+            .unwrap_or("1")
+            .to_owned(),
+        requested_mode: optional_text(payload, "requestedMode")
+            .unwrap_or("INTERACTIVE")
+            .to_owned(),
+        selected_language: optional_text(payload, "selectedLanguage")
+            .unwrap_or("KOTLIN")
+            .to_owned(),
+        selected_ui_framework: optional_text(payload, "selectedUiFramework")
+            .unwrap_or("COMPOSE")
+            .to_owned(),
+        workspace_root: optional_text(payload, "workspaceRoot")
+            .unwrap_or("")
+            .to_owned(),
+        changed_paths: text_list(payload, "changedPaths"),
+        required_evidence_kinds: text_list(payload, "requiredEvidenceKinds"),
+        policy_decision_id: optional_text(payload, "policyDecisionId")
+            .unwrap_or("")
+            .to_owned(),
+        schema_version: optional_number(payload, "schemaVersion")
+            .unwrap_or(1)
+            .try_into()
+            .unwrap_or(1),
+    };
+
+    let mut coordinator = PreviewCoordinator::new(project_id, &task_id);
+    coordinator.start_revision(request.to_request());
+    let record = PreviewSessionRecord {
+        project_id: project_id.to_owned(),
+        task_id,
+        preview_revision_id,
+        request,
+        artifact_id,
+        artifact_fingerprint,
+        android_profile,
+        toolchain_lock_id: technology_plan_version,
+        device_id: session.device_id,
+        emulator_session_id: session.emulator_session_id,
+        stage: PreviewStage::RequestAuthorized.as_str().to_owned(),
+        authority_state: coordinator.authority_state().map(state_token),
+        launch: None,
+        transport_generation: 0,
+        cursor: coordinator.reconnect_cursor(),
+        last_known_good: None,
+        invalidated_reason: None,
+        updated_at: now,
+    };
+    commit(
+        ledger,
+        &record,
+        PREVIEW_START_EVENT,
+        coordinator.execution_truth(),
+        now,
+    )?;
+    Ok(json!({ "preview": record.view(coordinator.execution_truth()) }))
+}
+
+/// Serve `preview.stop` (BS §76.1, §69.5).
+pub fn stop(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+) -> Result<Value, CoordinationError> {
+    stop_at(ledger, project_id, payload, now_epoch_seconds())
+}
+
+/// Serve `preview.stop` at `now` (epoch seconds).
+pub fn stop_at(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+    now: u64,
+) -> Result<Value, CoordinationError> {
+    let task_id = text(payload, "taskId")?.to_owned();
+    let mut record = preview_session(ledger, project_id, &task_id)?.ok_or_else(|| {
+        CoordinationError::Conflict {
+            code: "NO_PREVIEW_SESSION",
+            message: format!("task '{task_id}' has no preview session to stop"),
+        }
+    })?;
+    if let Some(named) = optional_text(payload, "previewRevisionId")
+        && named != record.preview_revision_id
+    {
+        return Err(CoordinationError::Conflict {
+            code: "PREVIEW_REVISION_CHANGED",
+            message: format!(
+                "task '{task_id}' is previewing '{}', not '{named}'",
+                record.preview_revision_id
+            ),
+        });
+    }
+    let launch = record
+        .launch
+        .clone()
+        .ok_or_else(|| CoordinationError::Conflict {
+            code: "PREVIEW_NOT_LAUNCHED",
+            message: format!(
+                "preview '{}' has not launched, so there is nothing to stop",
+                record.preview_revision_id
+            ),
+        })?;
+    if launch.lifecycle() == Some(LaunchLifecycle::Stopped) {
+        return Err(CoordinationError::Conflict {
+            code: "PREVIEW_ALREADY_STOPPED",
+            message: format!(
+                "the launch of preview '{}' is already stopped",
+                record.preview_revision_id
+            ),
+        });
+    }
+
+    let mut coordinator = restore(&record)?;
+    let stopped = coordinator.stop_launch().map_err(launch_refusal)?;
+    record.stage = stage_token(coordinator.stage()).to_owned();
+    record.authority_state = coordinator.authority_state().map(state_token);
+    record.cursor = coordinator.reconnect_cursor();
+    record.updated_at = now;
+    if let Some(stored) = record.launch.as_mut() {
+        stored.lifecycle = launch_token(LaunchLifecycle::Stopped).to_owned();
+        stored.application_process_id = stopped.application_process_id.clone();
+    }
+    commit(
+        ledger,
+        &record,
+        PREVIEW_STOP_EVENT,
+        coordinator.execution_truth(),
+        now,
+    )?;
+    Ok(json!({
+        "preview": record.view(coordinator.execution_truth()),
+        "stoppedLaunchSessionId": stopped.launch_session_id,
+    }))
+}
+
+/// Serve `preview.promote` (BS §76.1, TA §73.5.1).
+pub fn promote(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+) -> Result<Value, CoordinationError> {
+    promote_at(ledger, project_id, payload, now_epoch_seconds())
+}
+
+/// Serve `preview.promote` at `now` (epoch seconds).
+pub fn promote_at(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+    now: u64,
+) -> Result<Value, CoordinationError> {
+    let task_id = text(payload, "taskId")?.to_owned();
+    let preview_revision_id = text(payload, "previewRevisionId")?.to_owned();
+    let mut record = preview_session(ledger, project_id, &task_id)?.ok_or_else(|| {
+        CoordinationError::Conflict {
+            code: "NO_PREVIEW_SESSION",
+            message: format!("task '{task_id}' has no preview session to promote"),
+        }
+    })?;
+    if record.preview_revision_id != preview_revision_id {
+        return Err(CoordinationError::Conflict {
+            code: "PREVIEW_REVISION_CHANGED",
+            message: format!(
+                "task '{task_id}' is previewing '{}', not '{preview_revision_id}'",
+                record.preview_revision_id
+            ),
+        });
+    }
+    if record.pipeline_stage() != Some(PreviewStage::Validating) {
+        return Err(CoordinationError::Conflict {
+            code: "PREVIEW_NOT_VALIDATING",
+            message: format!(
+                "preview '{}' is at {}, so a candidate cannot be offered to the promotion gate",
+                record.preview_revision_id, record.stage
+            ),
+        });
+    }
+
+    let mut coordinator = restore(&record)?;
+    let identity = record.candidate_identity();
+    let candidate = record.promotion_candidate();
+    let profile = required_evidence(payload)?;
+    let blockers = PromotionBlockers::default();
+    let graph = evidence_graph(ledger, project_id).map_err(|error| match error {
+        EvidenceProjectionError::Ledger(error) => CoordinationError::Ledger(error),
+        EvidenceProjectionError::Corrupt { sequence, detail } => CoordinationError::Conflict {
+            code: "EVIDENCE_PROJECTION_CORRUPT",
+            message: format!("evidence event {sequence} cannot be restored: {detail}"),
+        },
+    })?;
+    let attempt = coordinator.promote(
+        CandidatePromotion {
+            candidate: &candidate,
+            identity: &identity,
+            profile: &profile,
+            blockers: &blockers,
+        },
+        &graph,
+    );
+    match attempt {
+        PromotionAttempt::Admitted {
+            promotion,
+            last_known_good,
+        } => {
+            record.stage = stage_token(coordinator.stage()).to_owned();
+            record.authority_state = coordinator.authority_state().map(state_token);
+            record.cursor = coordinator.reconnect_cursor();
+            record.updated_at = now;
+            let sequence = ledger.projection_revision(project_id)?.saturating_add(1);
+            record.last_known_good = Some(StoredLastKnownGood {
+                preview_revision_id: last_known_good.preview_revision_id.clone(),
+                checkpoint_id: last_known_good.checkpoint_id.clone(),
+                artifact_fingerprint: last_known_good.artifact_fingerprint.clone(),
+                device_id: last_known_good.device_id.clone(),
+                emulator_session_id: last_known_good.emulator_session_id.clone(),
+                evidence_ids: last_known_good
+                    .evidence_ids
+                    .iter()
+                    .map(|id| id.as_str().to_owned())
+                    .collect(),
+                binding: StoredBinding::from_binding(&last_known_good.binding),
+                recorded_event_sequence: sequence,
+                recorded_projection_revision: ledger.projection_revision(project_id)?,
+            });
+            let sequence = commit(
+                ledger,
+                &record,
+                PREVIEW_PROMOTE_EVENT,
+                coordinator.execution_truth(),
+                now,
+            )?;
+            if let Some(good) = record.last_known_good.as_mut() {
+                good.recorded_event_sequence = sequence;
+            }
+            Ok(json!({
+                "preview": record.view(coordinator.execution_truth()),
+                "decision": {
+                    "outcome": "PASS",
+                    "evidenceIds": last_known_good.evidence_ids
+                        .iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect::<Vec<_>>(),
+                    "lastKnownGood": record.last_known_good.as_ref().map(|good| json!({
+                        "previewRevisionId": good.preview_revision_id,
+                        "checkpointId": good.checkpoint_id,
+                        "artifactFingerprint": good.artifact_fingerprint,
+                        "deviceId": good.device_id,
+                        "emulatorSessionId": good.emulator_session_id,
+                        "recordedEventSequence": good.recorded_event_sequence,
+                    })),
+                    "promotion": {
+                        "previewRevisionId": promotion.preview_revision_id(),
+                        "checkpointId": promotion.checkpoint_id().as_str(),
+                        "deviceId": promotion.device_id(),
+                        "emulatorSessionId": promotion.emulator_session_id(),
+                    },
+                },
+            }))
+        }
+        PromotionAttempt::StageRefused { stage } => Err(CoordinationError::Conflict {
+            code: "PREVIEW_NOT_VALIDATING",
+            message: format!(
+                "preview '{}' is at {}, so the gate is not offered a candidate",
+                record.preview_revision_id,
+                stage.as_str()
+            ),
+        }),
+        PromotionAttempt::CandidateNotCurrent { currentness } => Err(CoordinationError::Conflict {
+            code: "CANDIDATE_NOT_CURRENT",
+            message: format!(
+                "preview '{}' is not current against its committed launch: {}",
+                record.preview_revision_id,
+                currentness_summary(&currentness)
+            ),
+        }),
+        PromotionAttempt::NotActiveRevision {
+            preview_revision_id,
+        } => Err(CoordinationError::Conflict {
+            code: "NOT_ACTIVE_REVISION",
+            message: format!("'{preview_revision_id}' is not the active preview revision"),
+        }),
+        PromotionAttempt::GateRefused(decision) => Err(CoordinationError::Conflict {
+            code: decision.as_str(),
+            message: format!(
+                "the promotion gate refused preview '{}': {decision:?}",
+                record.preview_revision_id
+            ),
+        }),
+    }
+}
+
+/// One observed device-pipeline stage the device authority reports
+/// (TA §73.4, §73.14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceObservation {
+    /// The candidate built into an installable artifact.
+    BuildObserved,
+    /// The artifact installed on the bound emulator session and the launch
+    /// external effect committed.
+    InstallObserved {
+        /// The launch identity the device adapter minted.
+        launch_session_id: String,
+        /// The external effect coordinating the launch.
+        external_effect_id: String,
+        /// The runtime observation the launch's frames will support.
+        runtime_observation_id: String,
+        /// The device state fingerprint the install observed.
+        device_state_fingerprint: String,
+    },
+    /// The application process was observed running.
+    RunningObserved {
+        /// The launched application process identity.
+        application_process_id: String,
+        /// The runtime observation that names this process.
+        runtime_observation_id: String,
+        /// The application state fingerprint the observation captured.
+        application_state_fingerprint: String,
+    },
+    /// A synthetic interaction was observed on the running application.
+    InteractionObserved {
+        /// The interaction identity an answering frame carries.
+        interaction_causality_id: String,
+    },
+    /// The declared checks are being evaluated, so a candidate may be offered
+    /// to the promotion gate.
+    Validating,
+    /// The candidate failed a check or a runtime observation (TA §73.4
+    /// `FAILED_CANDIDATE`).
+    FailedCandidate,
+    /// The revision no longer matches the project revision it was built from,
+    /// so it is stale rather than silently representing the new source
+    /// (TA §73.7).
+    Stale,
+}
+
+/// Record one device-pipeline observation against a task's preview session.
+///
+/// This is the intake the Android device adapter calls (TA §73.12, §73.14): the
+/// observation is durable, and the coordinator — not the caller — decides
+/// whether the pipeline may advance. A stage the TA §73.4 machine does not
+/// allow from the session's current stage is a typed refusal.
+pub fn record_device_observation(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+    observation: &DeviceObservation,
+    now: u64,
+) -> Result<PreviewSessionRecord, CoordinationError> {
+    let now_ms = crate::orchestration::now_epoch_millis();
+    let mut record = preview_session(ledger, project_id, task_id)?.ok_or_else(|| {
+        CoordinationError::Conflict {
+            code: "NO_PREVIEW_SESSION",
+            message: format!("task '{task_id}' has no preview session to observe"),
+        }
+    })?;
+    let mut coordinator = restore(&record)?;
+    match observation {
+        DeviceObservation::BuildObserved => {
+            coordinator
+                .advance(PreviewStage::Building)
+                .map_err(refusal)?;
+            coordinator
+                .advance(PreviewStage::BuildObserved)
+                .map_err(refusal)?;
+        }
+        DeviceObservation::InstallObserved {
+            launch_session_id,
+            external_effect_id,
+            runtime_observation_id,
+            device_state_fingerprint,
+        } => {
+            coordinator
+                .advance(PreviewStage::Installing)
+                .map_err(refusal)?;
+            coordinator
+                .advance(PreviewStage::InstallObserved)
+                .map_err(refusal)?;
+            let generation = record.transport_generation.saturating_add(1);
+            let binding = StoredBinding {
+                project_revision_id: record.request.project_revision_id.clone(),
+                preview_revision_id: record.preview_revision_id.clone(),
+                artifact_fingerprint: record.artifact_fingerprint.clone(),
+                device_id: record.device_id.clone(),
+                emulator_session_id: record.emulator_session_id.clone(),
+                device_state_fingerprint: device_state_fingerprint.clone(),
+                application_state_fingerprint: String::new(),
+                runtime_observation_id: runtime_observation_id.clone(),
+                render_transport_generation: generation,
+                interaction_causality_id: None,
+            };
+            let session = LaunchSession {
+                launch_session_id: launch_session_id.clone(),
+                preview_revision_id: record.preview_revision_id.clone(),
+                project_revision_id: record.request.project_revision_id.clone(),
+                artifact_id: record.artifact_id.clone(),
+                artifact_fingerprint: record.artifact_fingerprint.clone(),
+                emulator_session_id: record.emulator_session_id.clone(),
+                device_id: record.device_id.clone(),
+                application_process_id: String::new(),
+                device_session_id: record.emulator_session_id.clone(),
+                external_effect_id: external_effect_id.clone(),
+                started_at: now_ms,
+                committed_at: None,
+            };
+            coordinator
+                .start_launch(session, binding.to_binding())
+                .map_err(launch_refusal)?;
+            record.transport_generation = generation;
+            record.launch = Some(StoredLaunch {
+                launch_session_id: launch_session_id.clone(),
+                preview_revision_id: record.preview_revision_id.clone(),
+                project_revision_id: record.request.project_revision_id.clone(),
+                artifact_id: record.artifact_id.clone(),
+                artifact_fingerprint: record.artifact_fingerprint.clone(),
+                emulator_session_id: record.emulator_session_id.clone(),
+                device_id: record.device_id.clone(),
+                application_process_id: String::new(),
+                device_session_id: record.emulator_session_id.clone(),
+                external_effect_id: external_effect_id.clone(),
+                started_at: now_ms,
+                committed_at: None,
+                lifecycle: launch_token(LaunchLifecycle::Starting).to_owned(),
+                runtime_observation_id: Some(runtime_observation_id.clone()),
+                binding,
+            });
+        }
+        DeviceObservation::RunningObserved {
+            application_process_id,
+            runtime_observation_id,
+            application_state_fingerprint,
+        } => {
+            coordinator
+                .commit_launch(now_ms, application_process_id.clone())
+                .map_err(launch_refusal)?;
+            coordinator
+                .observe_running(runtime_observation_id.clone())
+                .map_err(launch_refusal)?;
+            if let Some(launch) = record.launch.as_mut() {
+                launch.application_process_id = application_process_id.clone();
+                launch.runtime_observation_id = Some(runtime_observation_id.clone());
+                launch.committed_at = Some(now_ms);
+                launch.lifecycle = launch_token(LaunchLifecycle::Committed).to_owned();
+                launch.binding.application_state_fingerprint =
+                    application_state_fingerprint.clone();
+            }
+        }
+        DeviceObservation::InteractionObserved {
+            interaction_causality_id,
+        } => {
+            coordinator
+                .advance(PreviewStage::InteractionObserved)
+                .map_err(refusal)?;
+            if let Some(launch) = record.launch.as_mut() {
+                launch.binding.interaction_causality_id = Some(interaction_causality_id.clone());
+            }
+        }
+        DeviceObservation::Validating => {
+            coordinator
+                .advance(PreviewStage::Validating)
+                .map_err(refusal)?;
+        }
+        DeviceObservation::FailedCandidate => {
+            coordinator
+                .advance(PreviewStage::FailedCandidate)
+                .map_err(refusal)?;
+        }
+        DeviceObservation::Stale => {
+            coordinator.advance(PreviewStage::Stale).map_err(refusal)?;
+        }
+    }
+    record.stage = stage_token(coordinator.stage()).to_owned();
+    record.authority_state = coordinator.authority_state().map(state_token);
+    record.cursor = coordinator.reconnect_cursor();
+    record.updated_at = now;
+    commit(
+        ledger,
+        &record,
+        PREVIEW_OBSERVATION_EVENT,
+        coordinator.execution_truth(),
+        now,
+    )?;
+    Ok(record)
+}
+
+/// Commit one session record and return its event sequence.
+///
+/// The payload carries the session record the replay reads back *and* the
+/// preview projection of that same record at the top level, so a projection
+/// built from the durable event stream reports the identity the command
+/// accepted rather than only the identity's nested form.
+fn commit(
+    ledger: &Ledger,
+    record: &PreviewSessionRecord,
+    event_type: &str,
+    truth: PreviewLabel,
+    now: u64,
+) -> Result<u64, CoordinationError> {
+    let mut payload = json!({ "session": record, "recordedAt": now });
+    if let (Some(target), Value::Object(projection)) = (payload.as_object_mut(), record.view(truth))
+    {
+        for (field, value) in projection {
+            target.insert(field, value);
+        }
+    }
+    Ok(ledger.record_event(
+        &record.project_id,
+        event_type,
+        Some(&record.task_id),
+        payload,
+    )?)
+}
+
+/// The canonical token of a preview truth label (build spec §69.3).
+fn truth_token(label: PreviewLabel) -> &'static str {
+    match label {
+        PreviewLabel::Predicted => "PREDICTED",
+        PreviewLabel::Simulated => "SIMULATED",
+        PreviewLabel::Requested => "REQUESTED",
+        PreviewLabel::Observed => "OBSERVED",
+        PreviewLabel::Verified => "VERIFIED",
+        PreviewLabel::Stale => "STALE",
+        PreviewLabel::Invalidated => "INVALIDATED",
+    }
+}
+
+/// Whether a session at `stage` admits a new candidate pipeline (TA §73.7).
+fn restartable(stage: Option<PreviewStage>) -> bool {
+    matches!(
+        stage,
+        None | Some(PreviewStage::Stale)
+            | Some(PreviewStage::Invalidated)
+            | Some(PreviewStage::FailedCandidate)
+    )
+}
+
+/// Rebuild a coordinator from a durable session record.
+///
+/// The session is replayed through the coordinator's own transitions: the
+/// request is re-accepted, the launch identity is re-adopted with the recorded
+/// transport generation, and the pipeline is walked to the recorded stage along
+/// the TA §73.4 edges. A record whose identity the machine cannot carry forward
+/// is refused, never repaired by a shortcut.
+fn restore(record: &PreviewSessionRecord) -> Result<PreviewCoordinator, CoordinationError> {
+    let target = record
+        .pipeline_stage()
+        .ok_or_else(|| CoordinationError::Conflict {
+            code: "PREVIEW_SESSION_CORRUPT",
+            message: format!("'{}' is not a pipeline stage", record.stage),
+        })?;
+    let mut coordinator = PreviewCoordinator::new(&record.project_id, &record.task_id);
+    coordinator.start_revision(record.request.to_request());
+    if let Some(last_known_good) = &record.last_known_good {
+        coordinator.restore_last_known_good(last_known_good.to_last_known_good());
+    }
+    if let Some(launch) = &record.launch {
+        walk_to(&mut coordinator, PreviewStage::InstallObserved)?;
+        coordinator
+            .start_launch(launch.to_session(), launch.binding.to_binding())
+            .map_err(launch_refusal)?;
+        if let Some(committed_at) = launch.committed_at {
+            coordinator
+                .commit_launch(committed_at, launch.application_process_id.clone())
+                .map_err(launch_refusal)?;
+            if let Some(runtime_observation_id) = &launch.runtime_observation_id {
+                coordinator
+                    .observe_running(runtime_observation_id.clone())
+                    .map_err(launch_refusal)?;
+            }
+        }
+        if launch.lifecycle() == Some(LaunchLifecycle::Stopped) {
+            coordinator.stop_launch().map_err(launch_refusal)?;
+        }
+    }
+    walk_to(&mut coordinator, target)?;
+    Ok(coordinator)
+}
+
+/// Advance a coordinator to `target` along the TA §73.4 legal edges.
+fn walk_to(
+    coordinator: &mut PreviewCoordinator,
+    target: PreviewStage,
+) -> Result<(), CoordinationError> {
+    let from = coordinator.stage();
+    if from == target {
+        return Ok(());
+    }
+    let path = stage_path(from, target).ok_or_else(|| CoordinationError::Conflict {
+        code: "PREVIEW_TRANSITION_REFUSED",
+        message: format!(
+            "preview stage {} cannot reach {}",
+            from.as_str(),
+            target.as_str()
+        ),
+    })?;
+    for step in path {
+        coordinator.advance(step).map_err(refusal)?;
+    }
+    Ok(())
+}
+
+/// The shortest legal path between two pipeline stages.
+fn stage_path(from: PreviewStage, to: PreviewStage) -> Option<Vec<PreviewStage>> {
+    let mut queue = VecDeque::from([(from, Vec::new())]);
+    let mut seen = vec![from];
+    while let Some((stage, path)) = queue.pop_front() {
+        for &next in stage.legal_successors() {
+            if seen.contains(&next) {
+                continue;
+            }
+            let mut candidate = path.clone();
+            candidate.push(next);
+            if next == to {
+                return Some(candidate);
+            }
+            seen.push(next);
+            queue.push_back((next, candidate));
+        }
+    }
+    None
+}
+
+/// The required evidence profile a promotion evaluates (TA §73.5.1).
+///
+/// The probe names the durable evidence records it requires per category. Naming
+/// an id grants nothing: the gate resolves each one in the evidence authority's
+/// graph and refuses anything unknown, stale, model-authored, or bound to a
+/// different candidate.
+fn required_evidence(payload: &Value) -> Result<RequiredEvidenceProfile, CoordinationError> {
+    let field = payload
+        .get("requiredEvidence")
+        .ok_or_else(|| CoordinationError::Invalid {
+            code: "MISSING_FIELD",
+            message: "the payload requires a \"requiredEvidence\" object".to_owned(),
+        })?;
+    if !field.is_object() {
+        return Err(CoordinationError::Invalid {
+            code: "MISSING_FIELD",
+            message: "\"requiredEvidence\" must be an object of the five profile categories"
+                .to_owned(),
+        });
+    }
+    let mut profile = RequiredEvidenceProfile {
+        source_and_asset_identity: Vec::new(),
+        build_and_artifact_hash: Vec::new(),
+        install_and_launch: Vec::new(),
+        interactions_and_tests: Vec::new(),
+        visual_accessibility_diagnostics: Vec::new(),
+    };
+    for kind in PromotionEvidenceKind::ALL {
+        let ids = profile_field(field, kind);
+        for id in ids {
+            profile.require(kind, EvidenceId::new(id));
+        }
+    }
+    Ok(profile)
+}
+
+/// The evidence ids one profile category names.
+fn profile_field(field: &Value, kind: PromotionEvidenceKind) -> Vec<String> {
+    let name = match kind {
+        PromotionEvidenceKind::SourceAndAssetIdentity => "sourceAndAssetIdentity",
+        PromotionEvidenceKind::BuildAndArtifactHash => "buildAndArtifactHash",
+        PromotionEvidenceKind::InstallAndLaunch => "installAndLaunch",
+        PromotionEvidenceKind::InteractionsAndTests => "interactionsAndTests",
+        PromotionEvidenceKind::VisualAccessibilityDiagnostics => "visualAccessibilityDiagnostics",
+    };
+    field
+        .get(name)
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The typed refusal of a pipeline transition.
+fn refusal(error: nirman_preview::PreviewTransitionRefusal) -> CoordinationError {
+    CoordinationError::Conflict {
+        code: "PREVIEW_TRANSITION_REFUSED",
+        message: error.to_string(),
+    }
+}
+
+/// The typed refusal of a launch operation.
+fn launch_refusal(error: LaunchRefusal) -> CoordinationError {
+    CoordinationError::Conflict {
+        code: "PREVIEW_LAUNCH_REFUSED",
+        message: error.to_string(),
+    }
+}
+
+/// A short, safe summary of why a candidate is not current.
+fn currentness_summary(currentness: &CandidateCurrentness) -> String {
+    match currentness {
+        CandidateCurrentness::Current => "current".to_owned(),
+        CandidateCurrentness::Incomplete { missing } => {
+            format!("the candidate declares no {}", missing.join(", "))
+        }
+        CandidateCurrentness::Stale { mismatches } => mismatches
+            .iter()
+            .map(|mismatch| mismatch.field)
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+/// The canonical token of a pipeline stage.
+fn stage_token(stage: PreviewStage) -> &'static str {
+    stage.as_str()
+}
+
+/// The canonical token of an authority state.
+fn state_token(state: PreviewAuthorityState) -> String {
+    state.as_str().to_owned()
+}
+
+/// The coordinator's launch lifecycle token.
+fn launch_token(lifecycle: LaunchLifecycle) -> &'static str {
+    match lifecycle {
+        LaunchLifecycle::Starting => "STARTING",
+        LaunchLifecycle::Committed => "COMMITTED",
+        LaunchLifecycle::Stopped => "STOPPED",
+    }
+}
+
+/// Parse a pipeline stage token.
+fn parse_stage(token: &str) -> Option<PreviewStage> {
+    ALL_STAGES.into_iter().find(|stage| stage.as_str() == token)
+}
+
+/// Every pipeline stage of the TA §73.4 machine.
+const ALL_STAGES: [PreviewStage; 15] = [
+    PreviewStage::NotRequested,
+    PreviewStage::RequestAuthorized,
+    PreviewStage::Building,
+    PreviewStage::BuildObserved,
+    PreviewStage::Installing,
+    PreviewStage::InstallObserved,
+    PreviewStage::Launching,
+    PreviewStage::RunningObserved,
+    PreviewStage::InteractionObserved,
+    PreviewStage::Validating,
+    PreviewStage::PromotedCurrent,
+    PreviewStage::FailedCandidate,
+    PreviewStage::Stale,
+    PreviewStage::Invalidated,
+    PreviewStage::Recovering,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nirman_control_plane::TaskScheduler;
+    use nirman_domain::ids::{ArtifactId, TaskId};
+    use nirman_evidence::{
+        CommandOrSource, EvidenceCaptureContext, EvidenceProvenance, EvidenceRecord,
+        EvidenceResult, EvidenceType, ReproducibilityStatus,
+    };
+
+    const PROJECT: &str = "project-a";
+    const TASK: &str = "task-1";
+
+    fn fixture() -> (Ledger, ManagedDeviceSession) {
+        let ledger = Ledger::open_in_memory().expect("ledger");
+        TaskScheduler::new(&ledger)
+            .start(PROJECT, TASK, "build a notes app")
+            .expect("task");
+        let session = ManagedDeviceSession {
+            project_id: PROJECT.to_owned(),
+            device_id: "emulator-1".to_owned(),
+            emulator_session_id: "emulator-session-1".to_owned(),
+            api_level: 34,
+            started_at: 1_000,
+            ended_at: None,
+        };
+        record_managed_device_session(&ledger, &session).expect("device session");
+        (ledger, session)
+    }
+
+    fn start_payload(revision: &str) -> Value {
+        json!({
+            "taskId": TASK,
+            "requestId": format!("request-{revision}"),
+            "previewRevisionId": revision,
+            "projectRevisionId": "project-rev-1",
+            "checkpointId": "checkpoint-1",
+            "sourceFingerprint": "source-1",
+            "assetManifestVersion": "assets-1",
+            "technologyPlanVersion": "toolchain-1",
+            "androidProfile": "API_34_PHONE",
+            "artifactId": "artifact-1",
+            "artifactFingerprint": "fingerprint-1",
+            "buildIdentity": "build-1",
+        })
+    }
+
+    /// Drive a started session to `Validating` through real device observations.
+    fn observe_to_validating(ledger: &Ledger) {
+        record_device_observation(
+            ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::BuildObserved,
+            1_010,
+        )
+        .expect("build observed");
+        record_device_observation(
+            ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::InstallObserved {
+                launch_session_id: "launch-1".to_owned(),
+                external_effect_id: "effect-1".to_owned(),
+                runtime_observation_id: "runtime-observation-1".to_owned(),
+                device_state_fingerprint: "device-state-1".to_owned(),
+            },
+            1_011,
+        )
+        .expect("install observed");
+        record_device_observation(
+            ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::RunningObserved {
+                application_process_id: "process-1".to_owned(),
+                runtime_observation_id: "runtime-observation-1".to_owned(),
+                application_state_fingerprint: "app-state-1".to_owned(),
+            },
+            1_012,
+        )
+        .expect("running observed");
+        record_device_observation(
+            ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::InteractionObserved {
+                interaction_causality_id: "interaction-1".to_owned(),
+            },
+            1_013,
+        )
+        .expect("interaction observed");
+        record_device_observation(ledger, PROJECT, TASK, &DeviceObservation::Validating, 1_014)
+            .expect("validating");
+    }
+
+    fn observation(
+        evidence_id: &str,
+        kind: EvidenceType,
+        device: &str,
+        revision: &str,
+    ) -> EvidenceRecord {
+        let mut record = EvidenceRecord::from_observation(
+            EvidenceId::new(evidence_id),
+            TaskId::new(TASK),
+            "node-1",
+            kind,
+            CommandOrSource::command("observed device operation"),
+            EvidenceResult::Passed,
+            EvidenceCaptureContext::new(
+                format!("event-{evidence_id}"),
+                "operation-1",
+                "emulator-session-1",
+                "project-rev-1",
+                "policy-1",
+                "inputs-hash-1",
+            ),
+        )
+        .expect("a real observation captures");
+        record.checkpoint_id = Some(CheckpointId::new("checkpoint-1"));
+        record.preview_revision_id = Some(PreviewId::new(revision));
+        record.device_identity = Some(device.to_owned());
+        record.artifact_id = Some(ArtifactId::new("artifact-1"));
+        record.artifact_references = vec!["fingerprint-1".to_owned()];
+        record.toolchain_lock_id = Some("toolchain-1".to_owned());
+        record.reproducibility_status = ReproducibilityStatus::RebuildMatched;
+        record
+    }
+
+    /// Persist one record in every promotion profile category.
+    fn record_profile(ledger: &Ledger, device: &str, revision: &str) -> Value {
+        let profile = [
+            (
+                "evidence-source",
+                EvidenceType::CommandResult,
+                "sourceAndAssetIdentity",
+            ),
+            (
+                "evidence-build",
+                EvidenceType::BuildArtifact,
+                "buildAndArtifactHash",
+            ),
+            (
+                "evidence-install",
+                EvidenceType::DeviceResult,
+                "installAndLaunch",
+            ),
+            (
+                "evidence-tests",
+                EvidenceType::TestReport,
+                "interactionsAndTests",
+            ),
+            (
+                "evidence-visual",
+                EvidenceType::Screenshot,
+                "visualAccessibilityDiagnostics",
+            ),
+        ];
+        let mut required = serde_json::Map::new();
+        for (evidence_id, kind, slot) in profile {
+            crate::evidence_projection::record_evidence(
+                ledger,
+                PROJECT,
+                &observation(evidence_id, kind, device, revision),
+                EvidenceProvenance::Observed,
+            )
+            .expect("evidence recorded");
+            required.insert(slot.to_owned(), json!([evidence_id]));
+        }
+        Value::Object(required)
+    }
+
+    fn promote_payload(revision: &str, required: Value) -> Value {
+        json!({
+            "taskId": TASK,
+            "previewRevisionId": revision,
+            "requiredEvidence": required,
+        })
+    }
+
+    #[test]
+    fn start_commits_a_revision_bound_session() {
+        let (ledger, session) = fixture();
+        let response =
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        assert_eq!(response["preview"]["stage"], "REQUEST_AUTHORIZED");
+        assert_eq!(response["preview"]["authorityState"], "REQUESTED");
+        assert_eq!(response["preview"]["deviceId"], "emulator-1");
+        assert_eq!(
+            response["preview"]["emulatorSessionId"],
+            session.emulator_session_id
+        );
+        assert_eq!(response["preview"]["launch"], Value::Null);
+
+        // The session is replayed from its committed event, not from memory.
+        let restored = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("present");
+        assert_eq!(restored.preview_revision_id, "preview-rev-1");
+        assert_eq!(restored.stage, "REQUEST_AUTHORIZED");
+        assert_eq!(restored.request.checkpoint_id, "checkpoint-1");
+    }
+
+    #[test]
+    fn start_without_a_managed_emulator_is_a_capability_refusal() {
+        let ledger = Ledger::open_in_memory().expect("ledger");
+        TaskScheduler::new(&ledger)
+            .start(PROJECT, TASK, "build a notes app")
+            .expect("task");
+        let error = start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010)
+            .expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Capability {
+                code: "NO_MANAGED_EMULATOR",
+                ..
+            }
+        ));
+        assert!(
+            preview_session(&ledger, PROJECT, TASK)
+                .expect("session")
+                .is_none(),
+            "a refused start commits no session"
+        );
+
+        // A session that ended cannot host a preview either.
+        let (ledger, session) = fixture();
+        end_managed_device_session(&ledger, PROJECT, &session.emulator_session_id, 1_005)
+            .expect("ended");
+        let error = start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010)
+            .expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Capability {
+                code: "NO_MANAGED_EMULATOR",
+                ..
+            }
+        ));
+
+        // A device the authority never recorded is not previewable either.
+        let (ledger, _session) = fixture();
+        let mut payload = start_payload("preview-rev-1");
+        payload["deviceId"] = json!("emulator-2");
+        let error = start_at(&ledger, PROJECT, &payload, 1_010).expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Capability {
+                code: "NO_MANAGED_EMULATOR",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_second_start_is_a_conflict_and_a_stale_revision_restarts() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let error = start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_011)
+            .expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_ALREADY_ACTIVE",
+                ..
+            }
+        ));
+
+        // A revision that went stale no longer blocks a new candidate (TA §73.7).
+        observe_to_validating(&ledger);
+        record_device_observation(&ledger, PROJECT, TASK, &DeviceObservation::Stale, 1_015)
+            .expect("stale");
+        let restarted =
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-2"), 1_020).expect("restarted");
+        assert_eq!(restarted["preview"]["previewRevisionId"], "preview-rev-2");
+        assert_eq!(restarted["preview"]["stage"], "REQUEST_AUTHORIZED");
+    }
+
+    #[test]
+    fn stop_marks_the_launch_stopped_and_refuses_a_second_stop() {
+        let (ledger, _session) = fixture();
+        let error =
+            stop_at(&ledger, PROJECT, &json!({ "taskId": TASK }), 1_010).expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "NO_PREVIEW_SESSION",
+                ..
+            }
+        ));
+
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let error =
+            stop_at(&ledger, PROJECT, &json!({ "taskId": TASK }), 1_011).expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_NOT_LAUNCHED",
+                ..
+            }
+        ));
+
+        observe_to_validating(&ledger);
+        let stopped =
+            stop_at(&ledger, PROJECT, &json!({ "taskId": TASK }), 1_020).expect("stopped");
+        assert_eq!(stopped["preview"]["stage"], "STALE");
+        assert_eq!(stopped["preview"]["authorityState"], "STALE");
+        assert_eq!(stopped["preview"]["launch"]["lifecycle"], "STOPPED");
+        assert_eq!(stopped["stoppedLaunchSessionId"], "launch-1");
+
+        let error =
+            stop_at(&ledger, PROJECT, &json!({ "taskId": TASK }), 1_021).expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_ALREADY_STOPPED",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn promote_admits_a_current_candidate_through_the_gate() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        let required = record_profile(&ledger, "emulator-1", "preview-rev-1");
+
+        let promoted = promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-1", required.clone()),
+            1_020,
+        )
+        .expect("promoted");
+        assert_eq!(promoted["preview"]["stage"], "PROMOTED_CURRENT");
+        assert_eq!(promoted["preview"]["authorityState"], "CONNECTED");
+        assert_eq!(promoted["decision"]["outcome"], "PASS");
+        assert_eq!(
+            promoted["preview"]["lastKnownGoodPreviewRevisionId"],
+            "preview-rev-1"
+        );
+        assert_eq!(
+            promoted["decision"]["evidenceIds"].as_array().map(Vec::len),
+            Some(5)
+        );
+
+        // The promoted session refuses a second promotion: the candidate is
+        // already current and connected.
+        let error = promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-1", required),
+            1_021,
+        )
+        .expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_NOT_VALIDATING",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn promote_never_promotes_a_non_current_candidate() {
+        // A candidate whose evidence names another emulator device is stale.
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        let required = record_profile(&ledger, "emulator-2", "preview-rev-1");
+        let error = promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-1", required),
+            1_020,
+        )
+        .expect_err("refused");
+        assert_eq!(error.code(), "STALE_IDENTITY");
+        assert_eq!(
+            preview_session(&ledger, PROJECT, TASK)
+                .expect("session")
+                .expect("present")
+                .stage,
+            "VALIDATING",
+            "a refused promotion leaves the candidate where it was"
+        );
+
+        // A promotion that names another revision is refused before the gate.
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        let required = record_profile(&ledger, "emulator-1", "preview-rev-1");
+        let error = promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-2", required),
+            1_020,
+        )
+        .expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_REVISION_CHANGED",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn promote_without_evidence_is_refused_with_missing_evidence() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        let error = promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-1", json!({})),
+            1_020,
+        )
+        .expect_err("refused");
+        assert_eq!(error.code(), "MISSING_EVIDENCE");
+
+        let error = promote_at(
+            &ledger,
+            PROJECT,
+            &json!({ "taskId": TASK, "previewRevisionId": "preview-rev-1" }),
+            1_020,
+        )
+        .expect_err("refused");
+        assert_eq!(error.code(), "MISSING_FIELD");
+    }
+
+    #[test]
+    fn promote_before_validation_is_refused() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let required = record_profile(&ledger, "emulator-1", "preview-rev-1");
+        let error = promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-1", required),
+            1_020,
+        )
+        .expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_NOT_VALIDATING",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_observation_the_state_machine_does_not_allow_is_a_typed_refusal() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::BuildObserved,
+            1_011,
+        )
+        .expect("build observed");
+        // A second build observation is not a legal edge.
+        let error = record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::BuildObserved,
+            1_012,
+        )
+        .expect_err("refused");
+        assert_eq!(error.code(), "PREVIEW_TRANSITION_REFUSED");
+
+        // And there is no session to observe before a start.
+        let error = record_device_observation(
+            &ledger,
+            "project-b",
+            TASK,
+            &DeviceObservation::BuildObserved,
+            1_013,
+        )
+        .expect_err("refused");
+        assert_eq!(error.code(), "NO_PREVIEW_SESSION");
+    }
+
+    #[test]
+    fn a_promoted_session_survives_a_reopened_ledger() {
+        let path =
+            std::env::temp_dir().join(format!("nirman-preview-session-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let ledger = Ledger::open(&path).expect("ledger");
+            TaskScheduler::new(&ledger)
+                .start(PROJECT, TASK, "build a notes app")
+                .expect("task");
+            record_managed_device_session(
+                &ledger,
+                &ManagedDeviceSession {
+                    project_id: PROJECT.to_owned(),
+                    device_id: "emulator-1".to_owned(),
+                    emulator_session_id: "emulator-session-1".to_owned(),
+                    api_level: 34,
+                    started_at: 1_000,
+                    ended_at: None,
+                },
+            )
+            .expect("device session");
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+            observe_to_validating(&ledger);
+            let required = record_profile(&ledger, "emulator-1", "preview-rev-1");
+            promote_at(
+                &ledger,
+                PROJECT,
+                &promote_payload("preview-rev-1", required),
+                1_020,
+            )
+            .expect("promoted");
+        }
+
+        let ledger = Ledger::open(&path).expect("reopen");
+        let restored = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("present");
+        assert_eq!(restored.stage, "PROMOTED_CURRENT");
+        assert_eq!(restored.authority_state.as_deref(), Some("CONNECTED"));
+        let last_known_good = restored.last_known_good.clone().expect("last known good");
+        assert_eq!(last_known_good.preview_revision_id, "preview-rev-1");
+        assert_eq!(last_known_good.evidence_ids.len(), 5);
+        // The evidence the promotion rests on is durable too.
+        let graph = crate::evidence_projection::evidence_graph(&ledger, PROJECT).expect("graph");
+        assert!(graph.record(&EvidenceId::new("evidence-install")).is_some());
+        // Rebuilding the coordinator from the durable record must succeed: the
+        // restored session is the one the machine can carry forward.
+        assert_eq!(
+            restore(&restored).expect("restored coordinator").stage(),
+            PreviewStage::PromotedCurrent
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The projected fields of the newest event of one type.
+    fn last_event(ledger: &Ledger, event_type: &str) -> Value {
+        ledger
+            .events_after(PROJECT, 0)
+            .expect("events")
+            .into_iter()
+            .rfind(|event| event.event_type == event_type)
+            .map(|event| event.payload)
+            .expect("a committed event")
+    }
+
+    #[test]
+    fn a_start_event_carries_the_build_identity_a_projection_must_expose() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+
+        let payload = last_event(&ledger, PREVIEW_START_EVENT);
+        // The accepted build identity is durable in the committed event, so a
+        // later `preview.start` or `preview.promote` is bindable from it.
+        assert_eq!(payload["taskId"], TASK);
+        assert_eq!(payload["previewRevisionId"], "preview-rev-1");
+        assert_eq!(payload["previewId"], "preview-rev-1");
+        assert_eq!(payload["requestId"], "request-preview-rev-1");
+        assert_eq!(payload["projectRevisionId"], "project-rev-1");
+        assert_eq!(payload["checkpointId"], "checkpoint-1");
+        assert_eq!(payload["sourceFingerprint"], "source-1");
+        assert_eq!(payload["assetManifestVersion"], "assets-1");
+        assert_eq!(payload["technologyPlanVersion"], "toolchain-1");
+        assert_eq!(payload["androidProfile"], "API_34_PHONE");
+        assert_eq!(payload["artifactId"], "artifact-1");
+        assert_eq!(payload["artifactFingerprint"], "fingerprint-1");
+        assert_eq!(payload["buildIdentity"], "build-1");
+        assert_eq!(payload["previewAuthorityState"], "REQUESTED");
+        assert_eq!(payload["truthLabel"], "PREDICTED");
+        assert_eq!(payload["deviceId"], "emulator-1");
+        assert_eq!(payload["emulatorSessionId"], "emulator-session-1");
+        // The record the restart reads back is still there, unchanged.
+        assert_eq!(payload["session"]["stage"], "REQUEST_AUTHORIZED");
+        assert_eq!(payload["session"]["request"]["buildIdentity"], "build-1");
+    }
+
+    #[test]
+    fn every_preview_event_reports_its_own_state_and_a_restart_replays_it() {
+        let path = std::env::temp_dir().join(format!(
+            "nirman-preview-projection-{}-{}.db",
+            std::process::id(),
+            now_epoch_seconds()
+        ));
+        let expected = {
+            let ledger = Ledger::open(&path).expect("ledger");
+            record_managed_device_session(
+                &ledger,
+                &ManagedDeviceSession {
+                    project_id: PROJECT.to_owned(),
+                    device_id: "emulator-1".to_owned(),
+                    emulator_session_id: "emulator-session-1".to_owned(),
+                    api_level: 34,
+                    started_at: 1_000,
+                    ended_at: None,
+                },
+            )
+            .expect("device session");
+            TaskScheduler::new(&ledger)
+                .start(PROJECT, TASK, "build a notes app")
+                .expect("task");
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+            observe_to_validating(&ledger);
+            let required = record_profile(&ledger, "emulator-1", "preview-rev-1");
+            promote_at(
+                &ledger,
+                PROJECT,
+                &promote_payload("preview-rev-1", required),
+                1_020,
+            )
+            .expect("promoted");
+
+            let observation = last_event(&ledger, PREVIEW_OBSERVATION_EVENT);
+            assert_eq!(observation["stage"], "VALIDATING");
+            assert_eq!(observation["previewAuthorityState"], "OBSERVING");
+            let promoted = last_event(&ledger, PREVIEW_PROMOTE_EVENT);
+            assert_eq!(promoted["stage"], "PROMOTED_CURRENT");
+            assert_eq!(promoted["previewAuthorityState"], "CONNECTED");
+            assert_eq!(promoted["truthLabel"], "VERIFIED");
+            assert_eq!(
+                promoted["lastKnownGood"]["previewRevisionId"],
+                "preview-rev-1"
+            );
+            assert_eq!(promoted["evidenceIds"].as_array().map(Vec::len), Some(5));
+            promoted
+        };
+
+        // A restart replays the same projection from the durable events.
+        let ledger = Ledger::open(&path).expect("reopen");
+        let replayed = last_event(&ledger, PREVIEW_PROMOTE_EVENT);
+        assert_eq!(replayed, expected);
+        let _ = std::fs::remove_file(&path);
+    }
+}

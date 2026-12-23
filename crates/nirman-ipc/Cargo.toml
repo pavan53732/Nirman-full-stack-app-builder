@@ -1,0 +1,16 @@
+[package]
+name = "nirman-ipc"
+description = "UI command registry, envelopes, and the SupervisorConnection protocol (TA §57.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

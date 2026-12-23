@@ -23,8 +23,8 @@
 #   2  usage error
 #
 # Usage: tools/verify.sh [--quick]
-#   --quick  skip the documentation conformance (mutation) harness, which is the
-#            slowest gate. The default run always executes it.
+#   --quick  accepted for compatibility; the documentation conformance harness
+#            it used to skip is retired (ADR-269), so it changes nothing today.
 
 set -uo pipefail
 
@@ -96,21 +96,11 @@ echo "root: ${ROOT}"
 echo "python: ${PYTHON_BIN:-<none>}"
 echo
 
-# ---------------------------------------------------------------- documentation
-if [ -z "${PYTHON_BIN}" ]; then
-  record "documentation" "USER_REQUIRED" "no python interpreter found on PATH"
-else
-  run_gate "documentation" "${PYTHON_BIN}" tools/verify_contract_graph.py .
-fi
-
-# -------------------------------------------------- documentation conformance
-if [ -z "${PYTHON_BIN}" ]; then
-  record "documentation-conformance" "USER_REQUIRED" "no python interpreter found on PATH"
-elif [ "${QUICK}" -eq 1 ]; then
-  record "documentation-conformance" "UNAVAILABLE" "skipped by --quick"
-else
-  run_gate "documentation-conformance" "${PYTHON_BIN}" tools/test_verify_contract_graph.py
-fi
+# The documentation contract-graph gates (verify_contract_graph.py and its
+# mutation battery) are coding-phase-retired: they are archived under attic/
+# and are not part of the local certification pipeline. This script certifies
+# the implementation: workspace foundation, Rust, host, fixtures and the
+# security baseline.
 
 # -------------------------------------------------------------------- foundation
 # M0 foundation: the Cargo workspace must exist and parse; the module-boundary

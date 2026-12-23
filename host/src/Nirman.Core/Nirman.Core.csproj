@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Presentation-independent host logic: project metadata, the recent-project
+       catalog, and settings that must never hold secrets (M1 work items 4-5). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Nirman.Core</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Nirman.Ipc\Nirman.Ipc.csproj" />
+  </ItemGroup>
+</Project>

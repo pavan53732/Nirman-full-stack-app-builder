@@ -1,0 +1,17 @@
+[package]
+name = "nirman-context"
+description = "ContextOrchestrator, MemoryStore, and ContextPackage assembly (TA §57.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+nirman-control-plane = { path = "../nirman-control-plane" }
+nirman-evidence = { path = "../nirman-evidence" }
+sha2 = "0.11.3"
+
+[lints]
+workspace = true

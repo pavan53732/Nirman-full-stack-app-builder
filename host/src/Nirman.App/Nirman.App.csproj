@@ -1,0 +1,63 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>Nirman.App</RootNamespace>
+    <AssemblyName>Nirman</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <UseWinUI>true</UseWinUI>
+    <!-- Unpackaged for development; MSIX packaging is a packaging milestone. -->
+    <WindowsPackageType>None</WindowsPackageType>
+    <Platforms>x64</Platforms>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Nirman.Core\Nirman.Core.csproj" />
+    <ProjectReference Include="..\Nirman.Ipc\Nirman.Ipc.csproj" />
+  </ItemGroup>
+
+  <!--
+    ADR-262: Nirman performs no local model inference, so the ONNX runtime and
+    Windows AI projections that Microsoft.WindowsAppSDK pulls transitively are
+    not part of the host. They are removed from the copy-local set, and the
+    assertion below fails the build if any of them reaches the output anyway.
+  -->
+  <Target Name="ExcludeForbiddenModelRuntimeAssets" BeforeTargets="_CopyFilesMarkedCopyLocal;CopyFilesToOutputDirectory;_CopyOutOfDateSourceItemsToOutputDirectory;_ComputeAppxPackagePayload">
+    <ItemGroup>
+      <ReferenceCopyLocalPaths
+          Remove="@(ReferenceCopyLocalPaths)"
+          Condition="'%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.AI' or '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime'" />
+      <!-- The package-id filter above misses assets whose copy-local entry carries a different
+           (or no) NuGetPackageId, so the same forbidden filename set the assertion checks is
+           removed here as well. -->
+      <ReferenceCopyLocalPaths
+          Remove="@(ReferenceCopyLocalPaths)"
+          Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)%(Extension)', '^(onnxruntime|Microsoft\.ML\.OnnxRuntime|Microsoft\.Windows\.AI(\..*)?)\.dll$|^.*\.onnx$'))" />
+      <ReferenceCopyLocalPaths
+          Remove="@(ReferenceCopyLocalPaths)"
+          Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)%(Extension)', '^(onnxruntime)\.dll$|^.*\.onnx$'))" />
+      <Content
+          Remove="@(Content)"
+          Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)%(Extension)', '^(onnxruntime|Microsoft\.ML\.OnnxRuntime|Microsoft\.Windows\.AI(\..*)?)\.dll$|^.*\.onnx$'))" />
+      <None
+          Remove="@(None)"
+          Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)%(Extension)', '^(onnxruntime|Microsoft\.ML\.OnnxRuntime|Microsoft\.Windows\.AI(\..*)?)\.dll$|^.*\.onnx$'))" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="AssertNoForbiddenModelRuntimeAssets" AfterTargets="Build">
+    <ItemGroup>
+      <_ForbiddenModelRuntimeAsset Include="$(OutDir)onnxruntime.dll" Condition="Exists('$(OutDir)onnxruntime.dll')" />
+      <_ForbiddenModelRuntimeAsset Include="$(OutDir)Microsoft.ML.OnnxRuntime.dll" Condition="Exists('$(OutDir)Microsoft.ML.OnnxRuntime.dll')" />
+      <_ForbiddenModelRuntimeAsset Include="$(OutDir)Microsoft.Windows.AI.*.dll" />
+      <_ForbiddenModelRuntimeAsset Include="$(OutDir)**\*.onnx" />
+    </ItemGroup>
+    <Error
+        Condition="'@(_ForbiddenModelRuntimeAsset)' != ''"
+        Text="ADR-262 forbids ONNX/Windows-AI assets in Nirman's output, but these were copied: @(_ForbiddenModelRuntimeAsset)" />
+  </Target>
+</Project>

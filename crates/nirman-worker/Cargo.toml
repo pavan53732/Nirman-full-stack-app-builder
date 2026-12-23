@@ -1,0 +1,25 @@
+[package]
+name = "nirman-worker"
+description = "NirmanWorker.exe — the isolated reasoning process, one per lease (TA §57.1, §3.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "NirmanWorker"
+path = "src/main.rs"
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+nirman-worker-ipc = { path = "../nirman-worker-ipc" }
+nirman-agents = { path = "../nirman-agents" }
+# The worker's pipe I/O must be asynchronous: a synchronous handle serializes
+# reads and writes, so a blocked read would stall heartbeats and acknowledgements.
+tokio = { version = "1.53", features = ["rt", "net", "io-util", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

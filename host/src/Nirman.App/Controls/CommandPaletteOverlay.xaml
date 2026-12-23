@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Nirman.App.Controls.CommandPaletteOverlay"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Nirman.App.Controls"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    IsTabStop="False"
+    UseSystemFocusVisuals="False">
+
+    <!--
+        The Ctrl+K overlay: one search field over the command kinds the host
+        already knows about. A kind that the supervisor does not serve yet is
+        listed with its honest availability label and cannot be run.
+    -->
+    <Grid x:Name="OverlayRoot"
+          Background="{ThemeResource NirmanDialogBackdropBrush}"
+          Visibility="Collapsed"
+          AutomationProperties.Name="Command palette"
+          AutomationProperties.AccessibilityView="Content">
+
+        <Border x:Name="PalettePanel"
+                MaxWidth="560"
+                MaxHeight="440"
+                Margin="24,68,24,24"
+                VerticalAlignment="Top"
+                HorizontalAlignment="Center"
+                Background="{ThemeResource NirmanTransientSurfaceBrush}"
+                BorderBrush="{ThemeResource NirmanHairlineStrongBrush}"
+                BorderThickness="1"
+                CornerRadius="{StaticResource NirmanRadiusDialog}"
+                AutomationProperties.Name="Command palette panel"
+                AutomationProperties.AccessibilityView="Content">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Grid Padding="14,10"
+                      ColumnSpacing="10"
+                      BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+                      BorderThickness="0,0,0,1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE721;"
+                               FontFamily="{StaticResource NirmanFontIcons}"
+                               FontSize="14"
+                               VerticalAlignment="Center"
+                               Foreground="{ThemeResource NirmanTextMutedBrush}"
+                               IsHitTestVisible="False" />
+                    <TextBox x:Name="PaletteQueryBox"
+                             Grid.Column="1"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             Padding="0"
+                             FontSize="13"
+                             PlaceholderText="Search commands by name or surface"
+                             AutomationProperties.Name="Search commands"
+                             TextChanged="OnQueryTextChanged" />
+                </Grid>
+
+                <ListView x:Name="PaletteResultsList"
+                          Grid.Row="1"
+                          Padding="6"
+                          ItemContainerStyle="{StaticResource NirmanPaletteRowStyle}"
+                          SelectionMode="Single"
+                          IsItemClickEnabled="False"
+                          AutomationProperties.Name="Command palette results"
+                          DoubleTapped="OnResultsDoubleTapped">
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="controls:PaletteEntry">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{x:Bind Glyph}"
+                                           FontFamily="{StaticResource NirmanFontIcons}"
+                                           FontSize="13"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource NirmanTextMutedBrush}" />
+                                <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                                    <TextBlock Text="{x:Bind Title}" Style="{StaticResource NirmanMonoStyle}" />
+                                    <TextBlock Text="{x:Bind Detail}" Style="{StaticResource NirmanMonoMetaStyle}" />
+                                </StackPanel>
+                                <TextBlock Grid.Column="2"
+                                           Text="{x:Bind AvailabilityLabel}"
+                                           VerticalAlignment="Center"
+                                           Style="{StaticResource NirmanMonoMetaStyle}"
+                                           Foreground="{ThemeResource NirmanWarningFgBrush}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+
+                <TextBlock x:Name="NoMatchesText"
+                           Grid.Row="1"
+                           Margin="16,10"
+                           Visibility="Collapsed"
+                           Style="{StaticResource NirmanCaptionStyle}"
+                           Text="No command matches that search." />
+
+                <Border Grid.Row="2"
+                        Padding="14,7"
+                        Background="{ThemeResource NirmanSurfaceL1Brush}"
+                        BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+                        BorderThickness="0,1,0,0"
+                        CornerRadius="0,0,12,12">
+                    <Grid>
+                        <TextBlock x:Name="AnnouncementText"
+                                   Opacity="0"
+                                   IsHitTestVisible="False"
+                                   FontSize="11"
+                                   AutomationProperties.LiveSetting="Polite" />
+                        <TextBlock x:Name="MatchCountText"
+                                   HorizontalAlignment="Right"
+                                   Style="{StaticResource NirmanMonoMetaStyle}" />
+                    </Grid>
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

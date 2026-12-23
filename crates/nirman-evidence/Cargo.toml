@@ -1,0 +1,14 @@
+[package]
+name = "nirman-evidence"
+description = "EvidenceAuthority, dependency graph, export verification, capability promotion (TA §57.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+
+[lints]
+workspace = true

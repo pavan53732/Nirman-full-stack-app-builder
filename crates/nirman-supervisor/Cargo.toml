@@ -1,0 +1,51 @@
+[package]
+name = "nirman-supervisor"
+description = "NirmanSupervisor.exe — the authoritative local control plane (TA §57.1, §57.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "NirmanSupervisor"
+path = "src/main.rs"
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+nirman-ipc = { path = "../nirman-ipc" }
+nirman-policy = { path = "../nirman-policy" }
+nirman-control-plane = { path = "../nirman-control-plane" }
+nirman-evidence = { path = "../nirman-evidence" }
+nirman-provider = { path = "../nirman-provider" }
+nirman-context = { path = "../nirman-context" }
+nirman-worker-ipc = { path = "../nirman-worker-ipc" }
+nirman-kernel = { path = "../nirman-kernel" }
+nirman-android = { path = "../nirman-android" }
+nirman-preview = { path = "../nirman-preview" }
+nirman-artifacts = { path = "../nirman-artifacts" }
+nirman-skills = { path = "../nirman-skills" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+# The provider profile validator rejects loopback and private hosts in
+# production (build spec §8.1); the test-support feature admits the local stub
+# server used by provider_pipe.rs.
+nirman-provider = { path = "../nirman-provider", features = ["test-support"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+# The workspace lints, spelled out rather than inherited: Cargo refuses to
+# combine `lints.workspace = true` with an override, and ADR-267 rule 1 needs
+# `unsafe_code` at `deny` in this crate. The workspace stays at `forbid`; only
+# `src/win32_pipe.rs` carries an `allow` for it, which `forbid` would reject.
+# Every other crate still inherits `forbid` from the workspace.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

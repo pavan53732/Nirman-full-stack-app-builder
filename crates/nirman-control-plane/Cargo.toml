@@ -1,0 +1,20 @@
+[package]
+name = "nirman-control-plane"
+description = "LifecycleAuthority, TaskScheduler, leases, checkpoints, ToolBroker, and the SQLite ledger (TA §57.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+nirman-ipc = { path = "../nirman-ipc" }
+nirman-policy = { path = "../nirman-policy" }
+nirman-evidence = { path = "../nirman-evidence" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

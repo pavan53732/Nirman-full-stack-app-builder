@@ -18,16 +18,16 @@ The canonical document set (ADR-220) is the ten root Markdown documents plus the
 | `GLOSSARY.md` | Terminology with a pointer to each term's defining section; reference only |
 | `README.md` | Explanatory overview; never authoritative |
 | `AGENTS.md` | This operational rulebook; binds agent process, never product or architecture content |
-| `tools/verify_contract_graph.py` | Documentation contract-graph and semantic certification, `INDEX.md` generation |
-| `tools/test_verify_contract_graph.py` | Mutation and conformance coverage for the documentation verifier |
+| `tools/verify.ps1` / `tools/verify.sh` | Local certification entry point (ADR-204): foundation, Rust, host, fixture, and security-baseline gates |
+| `attic/` | Retired documentation-phase tooling (`verify_contract_graph.py`, `test_verify_contract_graph.py`), preserved for reference and restorable; not part of certification |
 
 Document precedence is explicit: (1) accepted ADRs in `nirman-adrs.md` define locked architectural and product decisions; (2) `nirman-build-spec.md` defines normative product contracts and invariants; (3) `nirman-technical-architecture.md` defines implementation architecture and protocols; (4) `nirman-milestones.md` defines sequencing, fixtures, and exit gates; (5) `README.md` is explanatory only and cannot create or weaken a contract; and (6) `AGENTS.md` defines agent operating rules and cannot override accepted product contracts or ADRs. A `nirman-schemas.md` block carries the precedence of the section named on its owner line; `INDEX.md` and `GLOSSARY.md` carry none; `nirman-decisions.md` governs how decisions are written, not what they decide.
 
 ## 1.0 Specification-first mandate: Documents as blueprints for AI agents
 
 1. **Target consumer and purpose:** Every canonical document in this repository (`nirman-build-spec.md`, `nirman-technical-architecture.md`, `nirman-schemas.md`, `nirman-milestones.md`, `nirman-adrs.md`, `nirman-decisions.md`, `GLOSSARY.md`) is authored specifically as an unambiguous, machine-comprehensible, deterministic blueprint for autonomous AI coding agents to implement, test, and package the complete Nirman desktop application end-to-end.
-2. **Current operating phase:** The repository is strictly in the **Documentation & Architectural Hardening Phase**.
-3. **Prohibition of premature coding:** Agents MUST NOT generate ad-hoc application source code or partial implementations. Work is strictly restricted to specification perfection, capability auditing, architectural additions/removals, schema precision, and the total elimination of implementation ambiguity.
+2. **Current operating phase:** The repository is in the **Implementation Phase**. The canonical documents are now the binding blueprint that the implementation is built against and reconciled with; the documentation-phase certification machinery is retired to `attic/`.
+3. **Implementation is now the work:** Agents implement the canonical contracts in `crates/` and `host/`, keep the specification and the implementation in agreement, and report every divergence as a defect rather than silently following whichever side is more convenient. A contract change still requires the canonical documents to be updated in the same coherent change (§1.1).
 4. **Semantic comprehension over superficial grep:** Agents MUST NOT rely solely on shallow keyword grep searches to evaluate coverage or contracts. True architectural integrity requires deep semantic reading, structural comprehension of governing sections, cross-file contract tracing, and rigorous line-by-line validation of authorities and state machines.
 5. **Zero ambiguity standard:** Any gap, underspecified error condition, vague boundary, unmapped dependency, or ambient assumption will cause an autonomous agent to hallucinate or invent its own architectural patterns. An agent's primary duty in this phase is to ensure every contract, authority, state machine, and data model is fully specified, reconciled, and certified before coding commences.
 
@@ -177,7 +177,7 @@ Permitted specialist sub-agent roles for documentation-phase work include but ar
 - **Contract graph reviewer** — traces every contract registered in §67.8 through its authority, architecture, and milestone references
 - **ADR consistency checker** — verifies every accepted ADR is reflected in the relevant Build Spec, Technical Architecture, and milestone sections
 - **Milestone exit-gate auditor** — confirms every milestone's acceptance conditions are fully specified and cross-referenced
-- **Verifier conformance reviewer** — checks that `tools/verify_contract_graph.py` and `tools/test_verify_contract_graph.py` cover every registered contract, schema, and lifecycle state
+- **Runtime conformance reviewer** — checks that the Rust and host test suites cover every registered contract, schema, and lifecycle state, and that no capability is claimed as implemented without a test that would fail if it regressed
 - **Cross-document reconciler** — identifies any field, lifecycle state, authority name, or component that appears in more than one document with inconsistent definitions
 
 An orchestrating agent MUST NOT perform a documentation audit, review, or validation pass by reading all ten canonical documents sequentially in a single context window and producing a single inline report. That approach produces shallow coverage and misses cross-document inconsistencies that only emerge when each document is read deeply by a dedicated sub-agent.
@@ -491,8 +491,6 @@ Before committing:
 ```text
 git status --short
 git diff --check
-python tools/verify_contract_graph.py .        # documentation certification (present today)
-python tools/test_verify_contract_graph.py     # verifier mutation and conformance harness (present today)
 ./tools/verify.sh                              # Unix-like environments — present; runs every gate (ADR-204)
 .\\tools\\verify.ps1                          # Windows PowerShell — present; same gates, kept aligned (ADR-204)
 ```
@@ -583,14 +581,14 @@ If an agent encounters a concept that appears to require a new name, the correct
 
 ### 19.6 Agent must verify its own proposed changes against the verifier before reporting complete
 
-Before presenting any proposed documentation change to the user as ready to commit, the agent MUST run:
+Before presenting any proposed change to the user as ready to commit, the agent MUST run the local certification pipeline:
 
 ```text
-python tools/verify_contract_graph.py .
-python tools/test_verify_contract_graph.py
+./tools/verify.sh          # Unix-like
+.\tools\verify.ps1        # Windows PowerShell
 ```
 
-and confirm the output contains zero defects among the evaluated gates. An agent MUST NOT report a documentation change as complete, correct, or ready to commit based solely on its own reasoning about the change. The verifier is the authoritative gate for documentation certification; agent self-assessment is not a substitute.
+and confirm the output contains zero defects among the evaluated gates. An agent MUST NOT report a change as complete, correct, or ready to commit based solely on its own reasoning about the change. The certification pipeline is the authoritative gate; agent self-assessment is not a substitute.
 
 If the verifier reports a defect introduced by the agent's proposed change, the agent MUST fix the defect before reporting completion. If the verifier reports `LOCAL_CERTIFICATION_INCOMPLETE` on gates that were already incomplete before the change (foundation, Rust, host, fixture gates on a documentation-only tree), that is expected and does not block completion — only newly introduced defects block completion.
 
@@ -671,8 +669,8 @@ This rulebook is derived from the canonical repository documents listed in §1. 
 [3]: nirman-milestones.md
 [4]: nirman-decisions.md
 [5]: nirman-adrs.md
-[6]: tools/verify_contract_graph.py
-[7]: tools/test_verify_contract_graph.py
+[6]: tools/verify.ps1
+[7]: tools/verify.sh
 [8]: nirman-schemas.md
 
 All implementation agents must preserve the distinction between **Nirman as the Windows host application** and **the Android applications generated by Nirman**.

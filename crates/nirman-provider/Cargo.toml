@@ -1,0 +1,32 @@
+[package]
+name = "nirman-provider"
+description = "ModelGateway (TA §48), ProviderAdapter implementations (§57.8.1), provider bridge lifecycle and failure behaviour (§48.1, §48.3), and UsageRecord telemetry (§36.4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Enables the loopback-endpoint validation helper used by the stub-server
+# tests. It is never enabled for a production build.
+test-support = []
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio = { version = "1.53", features = ["time", "sync", "macros", "rt"] }
+tokio-util = "0.7"
+keyring = { version = "3", features = ["windows-native"] }
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+# Integration tests need a loopback stub server. Enabling this feature for the
+# test build lets them validate a local profile without weakening production
+# validation.
+nirman-provider = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

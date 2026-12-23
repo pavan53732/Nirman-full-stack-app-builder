@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Nirman.App.Controls.StatePill"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    IsTabStop="False"
+    UseSystemFocusVisuals="False">
+
+    <!--
+        One tinted pill: glyph, canonical state token, tinted surface, and a 1px
+        border. The tone picks both the surface style and the text tint, so the
+        state is never carried by color alone: the token text is always present
+        and is what a screen reader announces first.
+    -->
+    <ContentControl x:Name="PillSurface">
+        <StackPanel Orientation="Horizontal" Spacing="5">
+            <TextBlock x:Name="PillGlyph"
+                       FontFamily="{StaticResource NirmanFontIcons}"
+                       FontSize="11"
+                       VerticalAlignment="Center"
+                       IsHitTestVisible="False" />
+            <TextBlock x:Name="PillLabel"
+                       Style="{StaticResource NirmanPillTokenStyle}" />
+        </StackPanel>
+    </ContentControl>
+</UserControl>

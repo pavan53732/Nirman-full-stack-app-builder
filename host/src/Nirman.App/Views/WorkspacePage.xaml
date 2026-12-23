@@ -1,0 +1,910 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The workspace surface (build spec §18, §4.6, §71; technical architecture §81):
+  a three-pane IDE whose left rail is the files, task and checkpoint tree, whose
+  workbench holds the chat, the composer and the editor/diff/evidence/validation/
+  build tabs, and whose primary stage is the live Android preview. Every value
+  shown here is a projection of a supervisor record; the page holds no authority
+  and sends commands only.
+-->
+<Page
+    x:Class="Nirman.App.Views.WorkspacePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Nirman.App.Controls"
+    xmlns:presentation="using:Nirman.App.Presentation"
+    xmlns:views="using:Nirman.App.Views"
+    NavigationCacheMode="Required"
+    AutomationProperties.Name="Workspace">
+
+    <Page.Resources>
+        <DataTemplate x:Key="RailRowTemplate" x:DataType="views:WorkspaceTreeItem">
+            <StackPanel
+                Orientation="Horizontal"
+                Spacing="8"
+                AutomationProperties.Name="{x:Bind AccessibleName}">
+                <FontIcon
+                    FontFamily="{StaticResource NirmanFontIcons}"
+                    FontSize="12"
+                    Foreground="{ThemeResource NirmanTextMutedBrush}"
+                    Glyph="{x:Bind Glyph}" />
+                <TextBlock
+                    Text="{x:Bind Title}"
+                    Style="{StaticResource NirmanBodyStyle}"
+                    TextTrimming="CharacterEllipsis"
+                    VerticalAlignment="Center" />
+                <TextBlock
+                    Text="{x:Bind Meta}"
+                    Style="{StaticResource NirmanMonoMetaStyle}"
+                    VerticalAlignment="Center" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="UserTurnTemplate" x:DataType="presentation:ChatTurn">
+            <StackPanel Spacing="2" Margin="0,6,0,6" MaxWidth="{StaticResource NirmanProseMaxWidth}">
+                <TextBlock Text="{x:Bind SpeakerLabel}" Style="{StaticResource NirmanBodyStrongStyle}" />
+                <TextBlock
+                    Text="{x:Bind Text}"
+                    Style="{StaticResource NirmanBodyStyle}"
+                    IsTextSelectionEnabled="True" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ApprovalSummaryTemplate" x:DataType="presentation:ActionCenterCard">
+            <Border
+                Margin="0,4,0,0"
+                Padding="8"
+                Background="{ThemeResource NirmanWarningBgBrush}"
+                BorderBrush="{ThemeResource NirmanWarningBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="{StaticResource NirmanRadiusControl}">
+                <StackPanel Spacing="2">
+                    <TextBlock Text="Decision needed" Style="{StaticResource NirmanBodyStrongStyle}" />
+                    <TextBlock Text="{x:Bind AccessibleSummary}" Style="{StaticResource NirmanCaptionStyle}" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+
+        <!--
+          The assistant turn has seven labelled sections: speaker, body, decision,
+          evidence, next step, sources, and footer. A section with no projected
+          data is omitted rather than filled in, so the turn never reads as more
+          than the supervisor reported.
+        -->
+        <DataTemplate x:Key="AssistantTurnTemplate" x:DataType="presentation:ChatTurn">
+            <StackPanel Spacing="4" Margin="0,6,0,6" MaxWidth="{StaticResource NirmanProseMaxWidth}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <FontIcon
+                        FontFamily="{StaticResource NirmanFontIcons}"
+                        FontSize="12"
+                        Foreground="{ThemeResource NirmanAccentBrush}"
+                        Glyph="&#xE99A;" />
+                    <TextBlock Text="{x:Bind SpeakerLabel}" Style="{StaticResource NirmanBodyStrongStyle}" />
+                </StackPanel>
+                <TextBlock
+                    Text="{x:Bind Text}"
+                    Style="{StaticResource NirmanBodyStyle}"
+                    IsTextSelectionEnabled="True" />
+                <ContentControl
+                    HorizontalContentAlignment="Stretch"
+                    Content="{x:Bind Approval}"
+                    ContentTemplate="{StaticResource ApprovalSummaryTemplate}" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="SystemTurnTemplate" x:DataType="presentation:ChatTurn">
+            <StackPanel Spacing="2" Margin="0,4,0,4">
+                <TextBlock Text="{x:Bind SpeakerLabel}" Style="{StaticResource NirmanMonoMetaStyle}" />
+                <TextBlock Text="{x:Bind Text}" Style="{StaticResource NirmanCaptionStyle}" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ErrorTurnTemplate" x:DataType="presentation:ChatTurn">
+            <Border
+                Margin="0,4,0,4"
+                Padding="8"
+                Background="{ThemeResource NirmanErrorBgBrush}"
+                BorderBrush="{ThemeResource NirmanErrorBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="{StaticResource NirmanRadiusControl}">
+                <StackPanel Spacing="2">
+                    <TextBlock Text="{x:Bind SpeakerLabel}" Style="{StaticResource NirmanBodyStrongStyle}" />
+                    <TextBlock Text="{x:Bind Text}" Style="{StaticResource NirmanCaptionStyle}" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+
+        <controls:ChatTurnTemplateSelector
+            x:Key="ChatTurnSelector"
+            UserTemplate="{StaticResource UserTurnTemplate}"
+            AssistantTemplate="{StaticResource AssistantTurnTemplate}"
+            SystemTemplate="{StaticResource SystemTurnTemplate}"
+            ErrorTemplate="{StaticResource ErrorTurnTemplate}"
+            ActionCenterCardTemplate="{StaticResource ApprovalSummaryTemplate}" />
+    </Page.Resources>
+
+    <Grid x:Name="RootLayout" RowSpacing="0" KeyDown="OnRootKeyDown">
+
+        <VisualStateManager.VisualStateGroups>
+            <VisualStateGroup x:Name="LayoutStates">
+                <VisualState x:Name="UltrawideLayout">
+                    <VisualState.StateTriggers>
+                        <AdaptiveTrigger MinWindowWidth="1920" />
+                    </VisualState.StateTriggers>
+                    <VisualState.Setters>
+                        <Setter Target="RailColumn.Width" Value="300" />
+                        <Setter Target="StageColumn.Width" Value="440" />
+                        <Setter Target="MainRow.Height" Value="*" />
+                        <Setter Target="CompactStageRow.Height" Value="0" />
+                        <Setter Target="StagePane.(Grid.Row)" Value="0" />
+                        <Setter Target="StagePane.(Grid.Column)" Value="4" />
+                        <Setter Target="StagePane.(Grid.ColumnSpan)" Value="1" />
+                        <Setter Target="RailSplitter.Visibility" Value="Visible" />
+                        <Setter Target="StageSplitter.Visibility" Value="Visible" />
+                    </VisualState.Setters>
+                </VisualState>
+
+                <VisualState x:Name="WideLayout">
+                    <VisualState.StateTriggers>
+                        <AdaptiveTrigger MinWindowWidth="1440" />
+                    </VisualState.StateTriggers>
+                    <VisualState.Setters>
+                        <Setter Target="RailColumn.Width" Value="280" />
+                        <Setter Target="StageColumn.Width" Value="400" />
+                        <Setter Target="MainRow.Height" Value="*" />
+                        <Setter Target="CompactStageRow.Height" Value="0" />
+                        <Setter Target="StagePane.(Grid.Row)" Value="0" />
+                        <Setter Target="StagePane.(Grid.Column)" Value="4" />
+                        <Setter Target="StagePane.(Grid.ColumnSpan)" Value="1" />
+                        <Setter Target="RailSplitter.Visibility" Value="Visible" />
+                        <Setter Target="StageSplitter.Visibility" Value="Visible" />
+                    </VisualState.Setters>
+                </VisualState>
+
+                <VisualState x:Name="StandardLayout">
+                    <VisualState.StateTriggers>
+                        <AdaptiveTrigger MinWindowWidth="1160" />
+                    </VisualState.StateTriggers>
+                    <VisualState.Setters>
+                        <Setter Target="RailColumn.Width" Value="240" />
+                        <Setter Target="StageColumn.Width" Value="340" />
+                        <Setter Target="MainRow.Height" Value="*" />
+                        <Setter Target="CompactStageRow.Height" Value="0" />
+                        <Setter Target="StagePane.(Grid.Row)" Value="0" />
+                        <Setter Target="StagePane.(Grid.Column)" Value="4" />
+                        <Setter Target="StagePane.(Grid.ColumnSpan)" Value="1" />
+                        <Setter Target="RailSplitter.Visibility" Value="Visible" />
+                        <Setter Target="StageSplitter.Visibility" Value="Visible" />
+                    </VisualState.Setters>
+                </VisualState>
+
+                <VisualState x:Name="CompactLayout">
+                    <VisualState.StateTriggers>
+                        <AdaptiveTrigger MinWindowWidth="0" />
+                    </VisualState.StateTriggers>
+                    <VisualState.Setters>
+                        <Setter Target="RailColumn.Width" Value="0" />
+                        <Setter Target="StageColumn.Width" Value="0" />
+                        <Setter Target="MainRow.Height" Value="3*" />
+                        <Setter Target="CompactStageRow.Height" Value="2*" />
+                        <Setter Target="StagePane.(Grid.Row)" Value="1" />
+                        <Setter Target="StagePane.(Grid.Column)" Value="0" />
+                        <Setter Target="StagePane.(Grid.ColumnSpan)" Value="5" />
+                        <Setter Target="RailSplitter.Visibility" Value="Collapsed" />
+                        <Setter Target="StageSplitter.Visibility" Value="Collapsed" />
+                        <Setter Target="CompactRailButton.Visibility" Value="Visible" />
+                    </VisualState.Setters>
+                </VisualState>
+            </VisualStateGroup>
+        </VisualStateManager.VisualStateGroups>
+
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition x:Name="LogsRow" Height="0" />
+            <RowDefinition Height="24" />
+        </Grid.RowDefinitions>
+
+        <!-- Row 0: lifecycle toolbar. Exactly one primary action (Start task). -->
+        <Grid
+            Padding="12,8"
+            ColumnSpacing="12"
+            Background="{ThemeResource NirmanSurfaceL1Brush}"
+            BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+            BorderThickness="0,0,0,1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <TextBlock
+                    x:Name="ProjectNameText"
+                    Style="{StaticResource NirmanPageTitleStyle}"
+                    VerticalAlignment="Center"
+                    AutomationProperties.Name="Project name" />
+                <TextBlock
+                    x:Name="ProjectPathText"
+                    Style="{StaticResource NirmanMonoMetaStyle}"
+                    VerticalAlignment="Center"
+                    TextTrimming="CharacterEllipsis"
+                    MaxWidth="320"
+                    AutomationProperties.Name="Project folder" />
+                <Border Style="{StaticResource NirmanPillBorderStyle}" BorderBrush="{ThemeResource NirmanHairlineDefaultBrush}">
+                    <TextBlock
+                        x:Name="RevisionPillText"
+                        Text="rev 0"
+                        Style="{StaticResource NirmanStateTokenStyle}"
+                        Foreground="{ThemeResource NirmanTextSecondaryBrush}" />
+                </Border>
+
+                <!--
+                    The selected task's canonical state. A paused task and a
+                    requested cancellation are neutral, not information, so the
+                    pill is tinted by the views' severity class rather than by the
+                    presentation severity alone.
+                -->
+                <controls:StatePill
+                    x:Name="TaskStatePill"
+                    Subject="Task state"
+                    Visibility="Collapsed" />
+            </StackPanel>
+
+            <StackPanel
+                Grid.Column="1"
+                Orientation="Horizontal"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="8">
+                <Button
+                    x:Name="StartTaskButton"
+                    AccessKey="S"
+                    AutomationProperties.Name="Start a task for the goal in the composer"
+                    Click="OnStartTaskClicked"
+                    Content="Start task"
+                    Style="{StaticResource NirmanPrimaryButtonStyle}"
+                    TabIndex="1">
+                    <Button.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="Enter" Modifiers="Control" />
+                    </Button.KeyboardAccelerators>
+                </Button>
+
+                <Rectangle
+                    Width="1"
+                    Height="18"
+                    Fill="{ThemeResource NirmanHairlineDefaultBrush}" />
+
+                <Button
+                    x:Name="PauseButton"
+                    AccessKey="P"
+                    AutomationProperties.Name="Pause the selected task"
+                    Click="OnPauseClicked"
+                    Content="Pause"
+                    IsEnabled="False"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="2" />
+                <Button
+                    x:Name="ResumeButton"
+                    AccessKey="U"
+                    AutomationProperties.Name="Resume the selected task"
+                    Click="OnResumeClicked"
+                    Content="Resume"
+                    IsEnabled="False"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="3" />
+                <Button
+                    x:Name="CancelButton"
+                    AccessKey="X"
+                    AutomationProperties.Name="Cancel the selected task"
+                    Click="OnCancelClicked"
+                    Content="Cancel"
+                    IsEnabled="False"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="4" />
+
+            </StackPanel>
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <ProgressRing
+                    x:Name="BusyRing"
+                    Width="16"
+                    Height="16"
+                    IsActive="False"
+                    IsTabStop="False"
+                    AutomationProperties.Name="Working" />
+                <Button
+                    x:Name="ScreensButton"
+                    Click="OnScreensClicked"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="5"
+                    AutomationProperties.Name="Open a specialist screen">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon FontFamily="{StaticResource NirmanFontIcons}" FontSize="12" Glyph="&#xE8FD;" />
+                        <TextBlock Text="Screens" />
+                    </StackPanel>
+                    <Button.Flyout>
+                        <MenuFlyout x:Name="ScreensFlyout" Placement="BottomEdgeAlignedRight" />
+                    </Button.Flyout>
+                </Button>
+                <Button
+                    x:Name="CompactRailButton"
+                    Click="OnCompactRailClicked"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="6"
+                    Visibility="Collapsed"
+                    AutomationProperties.Name="Show the files and tasks rail">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon FontFamily="{StaticResource NirmanFontIcons}" FontSize="12" Glyph="&#xE8B7;" />
+                        <TextBlock Text="Files" />
+                    </StackPanel>
+                </Button>
+                <Button
+                    x:Name="ActionsButton"
+                    Click="OnActionsClicked"
+                    Content="Actions (0)"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="7"
+                    AutomationProperties.Name="More workspace actions">
+                    <Button.Flyout>
+                        <MenuFlyout x:Name="ActionsFlyout" Placement="BottomEdgeAlignedRight" />
+                    </Button.Flyout>
+                </Button>
+            </StackPanel>
+
+            <controls:SegmentedTabBar
+                x:Name="DisclosureTabs"
+                Grid.Column="3"
+                Width="228"
+                AccessibleName="Disclosure level"
+                SelectionChanged="OnDisclosureChanged"
+                TabIndex="8" />
+        </Grid>
+
+        <!-- Row 1: continuity and status. Both are projections; neither is authority. -->
+        <StackPanel Grid.Row="1" Padding="12,6" Spacing="6">
+            <!--
+                This page's own connection state. The shell banner speaks for the
+                window; this band speaks for the workspace, so the surface is never
+                silently reading as live while the stream is withheld or the
+                supervisor is unreachable.
+            -->
+            <controls:PageStateBand x:Name="ConnectionBand" Subject="Workspace connection" />
+
+            <InfoBar
+                x:Name="ContinuityBar"
+                IsClosable="False"
+                IsOpen="True"
+                Message="No continuity record has been projected by the supervisor yet."
+                Severity="Informational"
+                Title="Continuity unknown"
+                AutomationProperties.LiveSetting="Polite"
+                AutomationProperties.Name="Background continuity" />
+            <TextBlock
+                x:Name="ContinuityDimensionsText"
+                Style="{StaticResource NirmanMonoMetaStyle}"
+                Visibility="Collapsed" />
+            <InfoBar
+                x:Name="StatusBar"
+                IsClosable="True"
+                IsOpen="False"
+                Severity="Informational"
+                Title="Supervisor status"
+                AutomationProperties.LiveSetting="Assertive"
+                AutomationProperties.Name="Supervisor status" />
+        </StackPanel>
+
+        <!-- Row 2: the three-pane IDE. -->
+        <Grid x:Name="BodyGrid" Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="RailColumn" Width="240" />
+                <ColumnDefinition x:Name="RailSplitterColumn" Width="6" />
+                <ColumnDefinition x:Name="WorkbenchColumn" Width="*" />
+                <ColumnDefinition x:Name="StageSplitterColumn" Width="6" />
+                <ColumnDefinition x:Name="StageColumn" Width="340" />
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition x:Name="MainRow" Height="*" />
+                <RowDefinition x:Name="CompactStageRow" Height="0" />
+            </Grid.RowDefinitions>
+
+            <!-- Left rail: Files | Tasks | Checkpoints over a native TreeView. -->
+            <Border
+                x:Name="RailPane"
+                Grid.Row="0"
+                Grid.Column="0"
+                Background="{ThemeResource NirmanSurfaceL1Brush}"
+                BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+                BorderThickness="0,0,1,0">
+                <Grid Padding="12,10" RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="RailTitleText"
+                            Text="Files"
+                            Style="{StaticResource NirmanPaneTitleStyle}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            x:Name="RailCountText"
+                            Grid.Column="1"
+                            Style="{StaticResource NirmanMonoMetaStyle}"
+                            VerticalAlignment="Center" />
+                    </Grid>
+
+                    <controls:SegmentedTabBar
+                        x:Name="RailTabs"
+                        Grid.Row="1"
+                        AccessibleName="Left rail view"
+                        SelectionChanged="OnRailModeChanged"
+                        TabIndex="9" />
+
+                    <TextBox
+                        x:Name="FileFilterBox"
+                        Grid.Row="2"
+                        PlaceholderText="Filter files"
+                        TextChanged="OnFileFilterChanged"
+                        TabIndex="10"
+                        AutomationProperties.Name="Filter the workspace file tree" />
+
+                    <TreeView
+                        x:Name="RailTree"
+                        Grid.Row="3"
+                        ItemContainerStyle="{StaticResource NirmanTreeViewItemStyle}"
+                        ItemInvoked="OnRailTreeInvoked"
+                        ItemTemplate="{StaticResource RailRowTemplate}"
+                        SelectionMode="Single"
+                        TabIndex="11"
+                        AutomationProperties.Name="Workspace rail" />
+
+                    <TextBlock
+                        x:Name="RailEmptyText"
+                        Grid.Row="4"
+                        Style="{StaticResource NirmanCaptionStyle}"
+                        Text="No workspace entries are listed yet."
+                        Visibility="Collapsed" />
+                </Grid>
+            </Border>
+
+            <controls:PaneSplitter
+                x:Name="RailSplitter"
+                Grid.Row="0"
+                Grid.Column="1"
+                AutomationProperties.Name="Resize the left rail"
+                DragDelta="OnRailSplitterDragDelta"
+                Orientation="Vertical"
+                StepResized="OnRailSplitterStep"
+                TabIndex="12" />
+
+            <!-- Center workbench: tools above, chat and composer below. -->
+            <Grid Grid.Row="0" Grid.Column="2" Background="{ThemeResource NirmanSurfaceL2Brush}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="0.95*" />
+                    <RowDefinition Height="1.05*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <TabView
+                    x:Name="WorkbenchTabs"
+                    IsAddTabButtonVisible="False"
+                    TabWidthMode="SizeToContent"
+                    TabIndex="13"
+                    AutomationProperties.Name="Editor, diff, evidence, validation, and build">
+                    <TabViewItem Header="Editor" IsClosable="False" MinHeight="32">
+                        <Grid Padding="10" RowSpacing="6">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <views:WorkspaceCodeViewer x:Name="EditorViewer" TabIndex="14" />
+                        </Grid>
+                    </TabViewItem>
+
+                    <TabViewItem Header="Diff" IsClosable="False" MinHeight="32">
+                        <Grid Padding="10">
+                            <views:WorkspaceCodeViewer x:Name="DiffViewer" TabIndex="15" />
+                        </Grid>
+                    </TabViewItem>
+
+                    <TabViewItem Header="Evidence" IsClosable="False" MinHeight="32">
+                        <ScrollViewer Padding="10" VerticalScrollBarVisibility="Auto">
+                            <views:WorkspaceEvidenceChain
+                                x:Name="EvidenceChain"
+                                TabIndex="16"
+                                AutomationProperties.Name="Evidence chain" />
+                        </ScrollViewer>
+                    </TabViewItem>
+
+                    <TabViewItem Header="Validation" IsClosable="False" MinHeight="32">
+                        <ScrollViewer Padding="10" VerticalScrollBarVisibility="Auto">
+                            <StackPanel Spacing="8">
+                                <TextBox
+                                    x:Name="ProgramBox"
+                                    AutomationProperties.Name="Validation program"
+                                    Header="Program"
+                                    PlaceholderText="e.g. gradlew.bat" />
+                                <TextBox
+                                    x:Name="ArgsBox"
+                                    AutomationProperties.Name="Validation arguments"
+                                    Header="Arguments"
+                                    PlaceholderText="e.g. testDebugUnitTest --stacktrace" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button
+                                        x:Name="RunValidationButton"
+                                        AccessKey="V"
+                                        AutomationProperties.Name="Run validation for the selected task"
+                                        Click="OnRunValidationClicked"
+                                        Content="Run validation"
+                                        IsEnabled="False"
+                                        Style="{StaticResource NirmanSubtleButtonStyle}" />
+                                    <ProgressRing
+                                        x:Name="ValidationRing"
+                                        Width="16"
+                                        Height="16"
+                                        IsActive="False"
+                                        IsTabStop="False" />
+                                </StackPanel>
+                                <TextBlock
+                                    x:Name="ValidationHintText"
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="Select a task to enable validation." />
+                                <TextBlock
+                                    x:Name="ValidationSummaryText"
+                                    Style="{StaticResource NirmanBodyStrongStyle}"
+                                    AutomationProperties.LiveSetting="Polite" />
+                                <TextBlock Text="Standard output" Style="{StaticResource NirmanMonoMetaStyle}" />
+                                <TextBlock
+                                    x:Name="ValidationStdoutText"
+                                    FontFamily="{StaticResource NirmanFontMono}"
+                                    FontSize="12"
+                                    IsTextSelectionEnabled="True"
+                                    TextWrapping="Wrap" />
+                                <TextBlock Text="Standard error" Style="{StaticResource NirmanMonoMetaStyle}" />
+                                <TextBlock
+                                    x:Name="ValidationStderrText"
+                                    FontFamily="{StaticResource NirmanFontMono}"
+                                    FontSize="12"
+                                    IsTextSelectionEnabled="True"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabViewItem>
+
+                    <TabViewItem Header="Build" IsClosable="False" MinHeight="32">
+                        <ScrollViewer Padding="10" VerticalScrollBarVisibility="Auto">
+                            <StackPanel Spacing="8">
+                                <TextBox
+                                    x:Name="ProjectDirBox"
+                                    AutomationProperties.Name="Android project directory"
+                                    Header="Project directory"
+                                    PlaceholderText="Android project directory inside the workspace" />
+                                <TextBox
+                                    x:Name="GradleBox"
+                                    AutomationProperties.Name="Gradle executable"
+                                    Header="Gradle executable"
+                                    PlaceholderText="e.g. gradlew.bat"
+                                    Text="gradlew.bat" />
+                                <TextBox
+                                    x:Name="BuildTasksBox"
+                                    AutomationProperties.Name="Gradle tasks to run"
+                                    Header="Gradle tasks"
+                                    PlaceholderText="assembleDebug"
+                                    Text="assembleDebug" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button
+                                        x:Name="BuildApkButton"
+                                        AccessKey="B"
+                                        AutomationProperties.Name="Build the Android artifacts for the selected task"
+                                        Click="OnBuildApkClicked"
+                                        Content="Build APK"
+                                        IsEnabled="False"
+                                        Style="{StaticResource NirmanSubtleButtonStyle}" />
+                                    <ProgressRing
+                                        x:Name="BuildRing"
+                                        Width="16"
+                                        Height="16"
+                                        IsActive="False"
+                                        IsTabStop="False" />
+                                </StackPanel>
+                                <TextBlock
+                                    x:Name="BuildHintText"
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="Select a task to enable the build." />
+                                <TextBlock
+                                    x:Name="BuildSummaryText"
+                                    Style="{StaticResource NirmanBodyStrongStyle}"
+                                    AutomationProperties.LiveSetting="Polite" />
+                                <TextBlock Text="Artifacts" Style="{StaticResource NirmanMonoMetaStyle}" />
+                                <TextBlock
+                                    x:Name="BuildArtifactsText"
+                                    FontFamily="{StaticResource NirmanFontMono}"
+                                    FontSize="12"
+                                    IsTextSelectionEnabled="True"
+                                    TextWrapping="Wrap" />
+                                <TextBlock Text="Diagnostics" Style="{StaticResource NirmanMonoMetaStyle}" />
+                                <TextBlock
+                                    x:Name="BuildDiagnosticsText"
+                                    FontFamily="{StaticResource NirmanFontMono}"
+                                    FontSize="12"
+                                    IsTextSelectionEnabled="True"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabViewItem>
+                </TabView>
+
+                <!-- Chat: persistent turns, speaker before body, announced politely. -->
+                <Grid Grid.Row="1" Padding="10,6" RowSpacing="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Chat" Style="{StaticResource NirmanPaneTitleStyle}" />
+                    <ListView
+                        x:Name="ChatList"
+                        Grid.Row="1"
+                        ItemTemplateSelector="{StaticResource ChatTurnSelector}"
+                        SelectionMode="None"
+                        TabIndex="17"
+                        AutomationProperties.LiveSetting="Polite"
+                        AutomationProperties.Name="Chat with Nirman" />
+                </Grid>
+
+                <Border
+                    Grid.Row="2"
+                    Padding="10"
+                    Background="{ThemeResource NirmanSurfaceL3Brush}"
+                    BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+                    BorderThickness="0,1,0,0">
+                    <Grid RowSpacing="6">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBox
+                            x:Name="ComposerBox"
+                            AcceptsReturn="True"
+                            MaxHeight="140"
+                            MinHeight="52"
+                            PlaceholderText="Describe the Android app, or the change you want."
+                            TextWrapping="Wrap"
+                            KeyDown="OnComposerKeyDown"
+                            TabIndex="18"
+                            AutomationProperties.Name="Composer"
+                            AutomationProperties.HelpText="Enter starts a task with this text. Shift and Enter add a new line." />
+                        <Grid Grid.Row="1" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock
+                                x:Name="ComposerHintText"
+                                Style="{StaticResource NirmanCaptionStyle}"
+                                Text="Enter starts a task. Shift+Enter adds a line."
+                                VerticalAlignment="Center" />
+                            <Button
+                                x:Name="SendInstructionButton"
+                                Grid.Column="1"
+                                Click="OnSendInstructionClicked"
+                                Content="Send to task"
+                                Style="{StaticResource NirmanSubtleButtonStyle}"
+                                TabIndex="19"
+                                AutomationProperties.Name="Send this text to the selected task" />
+                        </Grid>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <controls:PaneSplitter
+                x:Name="StageSplitter"
+                Grid.Row="0"
+                Grid.Column="3"
+                AutomationProperties.Name="Resize the preview stage"
+                DragDelta="OnStageSplitterDragDelta"
+                Orientation="Vertical"
+                StepResized="OnStageSplitterStep"
+                TabIndex="20" />
+
+            <!-- The primary stage: the live Android preview and the decisions below it. -->
+            <Border
+                x:Name="StagePane"
+                Grid.Row="0"
+                Grid.Column="4"
+                Grid.ColumnSpan="1"
+                Background="{ThemeResource NirmanSurfaceL1Brush}"
+                BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+                BorderThickness="1,0,0,0">
+                <Grid RowSpacing="6">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <Grid Padding="10,8,10,0" ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Text="Preview"
+                            Style="{StaticResource NirmanPaneTitleStyle}"
+                            VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
+                            <Button
+                                x:Name="StartPreviewButton"
+                                Click="OnStartPreviewClicked"
+                                Content="Start preview"
+                                Style="{StaticResource NirmanSubtleButtonStyle}"
+                                TabIndex="21"
+                                AutomationProperties.Name="Start the Android preview" />
+                            <Button
+                                x:Name="StopPreviewButton"
+                                Click="OnStopPreviewClicked"
+                                Content="Stop preview"
+                                Style="{StaticResource NirmanSubtleButtonStyle}"
+                                TabIndex="22"
+                                AutomationProperties.Name="Stop the Android preview" />
+                        </StackPanel>
+                    </Grid>
+
+                    <views:WorkspacePreviewStage x:Name="PreviewStage" Grid.Row="1" Margin="10,0" />
+
+                    <Grid Grid.Row="2" Padding="10,0" RowSpacing="4">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <controls:SegmentedTabBar
+                            x:Name="CompareTabs"
+                            AccessibleName="Preview comparison mode"
+                            SelectionChanged="OnCompareChanged"
+                            TabIndex="23" />
+                        <TextBlock
+                            x:Name="PreviewAvailabilityText"
+                            Grid.Row="1"
+                            Style="{StaticResource NirmanCaptionStyle}" />
+                    </Grid>
+
+                    <Grid Grid.Row="3" Padding="10,0,10,8">
+                        <Expander
+                            x:Name="DecisionExpander"
+                            HorizontalAlignment="Stretch"
+                            Header="Decisions (0)"
+                            IsExpanded="True"
+                            TabIndex="24"
+                            AutomationProperties.Name="Action Center decisions">
+                            <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto">
+                                <StackPanel Spacing="6" Padding="0,6">
+                                    <TextBlock
+                                        x:Name="DecisionEmptyText"
+                                        Text="No decisions are waiting."
+                                        Style="{StaticResource NirmanCaptionStyle}"
+                                        AutomationProperties.LiveSetting="Polite" />
+                                    <StackPanel x:Name="DecisionStack" Spacing="6" />
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Expander>
+                    </Grid>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Row 3: logs and per-worker terminals; zero height in Calm. -->
+        <Border
+            x:Name="LogsPane"
+            Grid.Row="3"
+            Padding="0"
+            Background="{ThemeResource NirmanSurfaceL0Brush}"
+            BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+            BorderThickness="0,1,0,0">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Padding="12,6" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock
+                        Text="Logs"
+                        Style="{StaticResource NirmanPaneTitleStyle}"
+                        VerticalAlignment="Center" />
+                    <ComboBox
+                        x:Name="LogLevelCombo"
+                        Grid.Column="1"
+                        MinWidth="120"
+                        SelectionChanged="OnLogLevelChanged"
+                        TabIndex="25"
+                        AutomationProperties.Name="Minimum log level" />
+                    <TextBox
+                        x:Name="LogFilterBox"
+                        Grid.Column="2"
+                        PlaceholderText="Filter logs"
+                        TextChanged="OnLogFilterChanged"
+                        AutomationProperties.Name="Filter log entries" />
+                    <TextBlock
+                        x:Name="EventText"
+                        Grid.Column="3"
+                        Style="{StaticResource NirmanMonoMetaStyle}"
+                        VerticalAlignment="Center" />
+                    <Button
+                        x:Name="ClearLogButton"
+                        Grid.Column="4"
+                        Click="OnClearLogClicked"
+                        Content="Clear"
+                        Style="{StaticResource NirmanGhostButtonStyle}"
+                        AutomationProperties.Name="Clear the displayed log" />
+                </Grid>
+                <TabView
+                    x:Name="LogTabs"
+                    Grid.Row="1"
+                    IsAddTabButtonVisible="False"
+                    TabWidthMode="SizeToContent"
+                    AutomationProperties.Name="Logs and worker terminals">
+                    <TabViewItem Header="Activity" IsClosable="False" MinHeight="28">
+                        <ListView
+                            x:Name="LogList"
+                            ItemContainerStyle="{StaticResource NirmanListItemStyle}"
+                            SelectionMode="None"
+                            AutomationProperties.Name="Log entries">
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="x:String">
+                                    <TextBlock
+                                        FontFamily="{StaticResource NirmanFontMono}"
+                                        FontSize="12"
+                                        IsTextSelectionEnabled="True"
+                                        Text="{x:Bind}"
+                                        TextWrapping="Wrap" />
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </TabViewItem>
+                </TabView>
+            </Grid>
+        </Border>
+
+        <!-- Row 4: the 24px micro status strip. Observability only, never a budget meter. -->
+        <Grid
+            Grid.Row="4"
+            Padding="12,0"
+            Background="{ThemeResource NirmanSurfaceL0Brush}"
+            BorderBrush="{ThemeResource NirmanHairlineSubtleBrush}"
+            BorderThickness="0,1,0,0">
+            <StackPanel
+                Orientation="Horizontal"
+                Spacing="10"
+                VerticalAlignment="Center"
+                AutomationProperties.Name="Session status">
+                <TextBlock x:Name="ConnectionStripText" Text="Connection: connecting" Style="{StaticResource NirmanMonoMetaStyle}" />
+                <Rectangle Width="1" Height="12" Fill="{ThemeResource NirmanHairlineDefaultBrush}" />
+                <TextBlock x:Name="ProviderStripText" Text="Provider mode: unreported" Style="{StaticResource NirmanMonoMetaStyle}" />
+                <Rectangle Width="1" Height="12" Fill="{ThemeResource NirmanHairlineDefaultBrush}" />
+                <TextBlock x:Name="RevisionStripText" Text="rev 0" Style="{StaticResource NirmanMonoMetaStyle}" />
+                <Rectangle Width="1" Height="12" Fill="{ThemeResource NirmanHairlineDefaultBrush}" />
+                <TextBlock x:Name="SurfaceStripText" Text="SWAPCHAIN_PANEL" Style="{StaticResource NirmanMonoMetaStyle}" />
+                <Rectangle Width="1" Height="12" Fill="{ThemeResource NirmanHairlineDefaultBrush}" />
+                <TextBlock x:Name="WorkersStripText" Text="Workers: 0 active" Style="{StaticResource NirmanMonoMetaStyle}" />
+                <Rectangle Width="1" Height="12" Fill="{ThemeResource NirmanHairlineDefaultBrush}" />
+                <TextBlock x:Name="ElapsedStripText" Text="Elapsed 00s" Style="{StaticResource NirmanMonoMetaStyle}" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Page>

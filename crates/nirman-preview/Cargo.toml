@@ -1,0 +1,16 @@
+[package]
+name = "nirman-preview"
+description = "PreviewCoordinator, promotion gate, and the preview projection reducer (TA §57.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+nirman-android = { path = "../nirman-android" }
+nirman-evidence = { path = "../nirman-evidence" }
+
+[lints]
+workspace = true

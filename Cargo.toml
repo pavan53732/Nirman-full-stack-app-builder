@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/nirman-domain",
+    "crates/nirman-ipc",
+    "crates/nirman-policy",
+    "crates/nirman-control-plane",
+    "crates/nirman-evidence",
+    "crates/nirman-provider",
+    "crates/nirman-context",
+    "crates/nirman-worker-ipc",
+    "crates/nirman-kernel",
+    "crates/nirman-agents",
+    "crates/nirman-android",
+    "crates/nirman-preview",
+    "crates/nirman-artifacts",
+    "crates/nirman-skills",
+    "crates/nirman-supervisor",
+    "crates/nirman-worker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"

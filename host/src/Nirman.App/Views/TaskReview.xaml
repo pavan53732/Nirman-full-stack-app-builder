@@ -1,0 +1,285 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Task review (build spec §18).
+
+  Seven elements are mandatory: the original request, the implementation plan,
+  the changed files, the commands, the test results, the warnings, and the
+  keep-or-restore decision. Test results are the four VerificationRun outcomes
+  of nirman-schemas.md §2.53 (passed, failed, vacuous, skipped) plus the not-run
+  bucket, so a count is shown only when the supervisor reported it: no pass count
+  is ever inferred from the absence of failures.
+-->
+<Page
+    x:Class="Nirman.App.Views.TaskReview"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Nirman.App.Controls"
+    xmlns:views="using:Nirman.App.Views"
+    AutomationProperties.Name="Task review"
+    NavigationCacheMode="Required">
+
+    <Page.KeyboardAccelerators>
+        <KeyboardAccelerator Key="Escape" Invoked="OnEscapeInvoked" />
+    </Page.KeyboardAccelerators>
+
+    <Page.Resources>
+        <DataTemplate x:Key="ReviewItemTemplate" x:DataType="views:ReviewItemRow">
+            <Grid ColumnSpacing="10" Padding="2,3" AutomationProperties.Name="{x:Bind AccessibleName}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon
+                    FontFamily="{StaticResource NirmanFontIcons}"
+                    FontSize="11"
+                    Foreground="{ThemeResource NirmanTextMutedBrush}"
+                    Glyph="{x:Bind Glyph}"
+                    VerticalAlignment="Center" />
+                <TextBlock
+                    Grid.Column="1"
+                    Style="{StaticResource NirmanBodyStyle}"
+                    Text="{x:Bind Text}"
+                    TextWrapping="Wrap" />
+                <TextBlock
+                    Grid.Column="2"
+                    Style="{StaticResource NirmanMonoMetaStyle}"
+                    Text="{x:Bind Evidence}"
+                    VerticalAlignment="Center" />
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="TestBucketTemplate" x:DataType="views:ReviewTestBucketRow">
+            <Grid ColumnSpacing="10" Padding="2,4" AutomationProperties.Name="{x:Bind AccessibleName}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon
+                    FontFamily="{StaticResource NirmanFontIcons}"
+                    FontSize="11"
+                    Foreground="{x:Bind Foreground}"
+                    Glyph="{x:Bind Glyph}"
+                    VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Spacing="1">
+                    <TextBlock Style="{StaticResource NirmanBodyStrongStyle}" Text="{x:Bind Bucket}" />
+                    <TextBlock Style="{StaticResource NirmanCaptionStyle}" Text="{x:Bind Meaning}" />
+                </StackPanel>
+                <Border
+                    Grid.Column="2"
+                    Background="{x:Bind Background}"
+                    BorderBrush="{x:Bind Border}"
+                    Style="{StaticResource NirmanPillBorderStyle}"
+                    VerticalAlignment="Center">
+                    <TextBlock
+                        Foreground="{x:Bind Foreground}"
+                        FontFamily="{StaticResource NirmanFontMono}"
+                        FontSize="11"
+                        Text="{x:Bind Count}"
+                        Typography.NumeralAlignment="Tabular" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+    </Page.Resources>
+
+    <Grid Padding="20,16,20,20" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel MaxWidth="720" Spacing="2" HorizontalAlignment="Left">
+                <TextBlock Style="{StaticResource NirmanPageTitleStyle}" Text="Task review" />
+                <TextBlock
+                    Style="{StaticResource NirmanCaptionStyle}"
+                    Text="What was asked, what changed, what ran, and what the evidence supports. Every item names the evidence record it came from." />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
+                <Button
+                    x:Name="ExportMarkdownButton"
+                    AutomationProperties.Name="Export review as Markdown"
+                    Click="OnExportMarkdownClicked"
+                    Content="Export Markdown"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="1" />
+                <Button
+                    x:Name="ExportJsonButton"
+                    AutomationProperties.Name="Export review as JSON"
+                    Click="OnExportJsonClicked"
+                    Content="Export JSON"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="2" />
+            </StackPanel>
+        </Grid>
+
+        <!--
+            This page's own connection state: a stale or offline window says so
+            here rather than leaving the shell banner to speak for it.
+        -->
+        <controls:PageStateBand
+            x:Name="ConnectionBand"
+            Grid.Row="1"
+            Subject="Task review connection" />
+
+        <TextBlock
+            x:Name="ReviewSummaryText"
+            Grid.Row="2"
+            Style="{StaticResource NirmanCaptionStyle}"
+            Text="No review record has been read yet."
+            AutomationProperties.LiveSetting="Polite" />
+
+        <ScrollViewer
+            Grid.Row="3"
+            HorizontalScrollBarVisibility="Disabled"
+            VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="12" MaxWidth="960" HorizontalAlignment="Left">
+                <Border Style="{StaticResource NirmanCardStyle}">
+                    <StackPanel Spacing="6">
+                        <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Original request" />
+                        <TextBlock
+                            x:Name="RequestText"
+                            MaxWidth="{StaticResource NirmanProseMaxWidth}"
+                            Style="{StaticResource NirmanBodyStyle}"
+                            Text="No request has been reported."
+                            IsTextSelectionEnabled="True" />
+                    </StackPanel>
+                </Border>
+
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Style="{StaticResource NirmanCardStyle}">
+                        <StackPanel Spacing="6">
+                            <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Implementation plan" />
+                            <ListView
+                                x:Name="PlanList"
+                                AutomationProperties.Name="Implementation plan"
+                                ItemTemplate="{StaticResource ReviewItemTemplate}"
+                                SelectionMode="None" />
+                            <TextBlock
+                                x:Name="PlanEmptyText"
+                                Style="{StaticResource NirmanCaptionStyle}"
+                                Text="No plan has been reported."
+                                Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Grid.Column="1" Style="{StaticResource NirmanCardStyle}">
+                        <StackPanel Spacing="6">
+                            <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Changed files" />
+                            <ListView
+                                x:Name="ChangedFileList"
+                                AutomationProperties.Name="Changed files"
+                                ItemTemplate="{StaticResource ReviewItemTemplate}"
+                                SelectionMode="None" />
+                            <TextBlock
+                                x:Name="ChangedFilesEmptyText"
+                                Style="{StaticResource NirmanCaptionStyle}"
+                                Text="No changed file has been reported."
+                                Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Style="{StaticResource NirmanCardStyle}">
+                        <StackPanel Spacing="6">
+                            <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Commands" />
+                            <ListView
+                                x:Name="CommandList"
+                                AutomationProperties.Name="Commands that ran"
+                                ItemTemplate="{StaticResource ReviewItemTemplate}"
+                                SelectionMode="None" />
+                            <TextBlock
+                                x:Name="CommandsEmptyText"
+                                Style="{StaticResource NirmanCaptionStyle}"
+                                Text="No command has been reported."
+                                Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Grid.Column="1" Style="{StaticResource NirmanCardStyle}">
+                        <StackPanel Spacing="6">
+                            <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Warnings" />
+                            <ListView
+                                x:Name="WarningList"
+                                AutomationProperties.Name="Warnings"
+                                ItemTemplate="{StaticResource ReviewItemTemplate}"
+                                SelectionMode="None" />
+                            <TextBlock
+                                x:Name="WarningsEmptyText"
+                                Style="{StaticResource NirmanCaptionStyle}"
+                                Text="No warning has been reported."
+                                Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <Border Style="{StaticResource NirmanCardStyle}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Test results" />
+                        <TextBlock
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="Counts come from the verification records of this task. A bucket the record does not report reads not reported rather than zero." />
+                        <ListView
+                            x:Name="TestBucketList"
+                            AutomationProperties.Name="Test result buckets"
+                            ItemTemplate="{StaticResource TestBucketTemplate}"
+                            SelectionMode="None" />
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource NirmanCardStyle}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Keep or restore" />
+                        <TextBlock
+                            x:Name="DispositionConsequenceText"
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="Keeping the work leaves the current revision in place. Restoring returns the project to a named checkpoint and invalidates any preview bound to a later revision." />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button
+                                x:Name="KeepButton"
+                                AutomationProperties.Name="Keep this work"
+                                Click="OnKeepClicked"
+                                Content="Keep this work"
+                                Style="{StaticResource NirmanSubtleButtonStyle}"
+                                TabIndex="3" />
+                            <Button
+                                x:Name="RestoreButton"
+                                AutomationProperties.Name="Restore a checkpoint"
+                                Click="OnRestoreClicked"
+                                Content="Restore checkpoint"
+                                Style="{StaticResource NirmanSubtleButtonStyle}"
+                                TabIndex="4" />
+                        </StackPanel>
+                        <TextBlock
+                            x:Name="DispositionAvailabilityText"
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="Availability is read from the supervisor's command table." />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- The loading state covers the record region, so nothing shifts when it lands. -->
+        <controls:PageLoadingSkeleton x:Name="LoadingState" Grid.Row="3" />
+    </Grid>
+</Page>

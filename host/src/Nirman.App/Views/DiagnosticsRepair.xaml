@@ -1,0 +1,281 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Environment diagnostics and repair (build spec §18, §9.2, §79).
+
+  The four-state invariant header keeps host, target, validation, and
+  certification separate, because they are never one BUILD=SUCCESS result
+  (BS §79.1). Tool rows use the five-state §9.2 vocabulary, the capability matrix
+  is the twenty-four-id §79.7 vocabulary with the four-state §79.4
+  classification, and every repair action states what it will change before it
+  runs and is gated on a served command.
+-->
+<Page
+    x:Class="Nirman.App.Views.DiagnosticsRepair"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Nirman.App.Controls"
+    xmlns:views="using:Nirman.App.Views"
+    AutomationProperties.Name="Environment diagnostics">
+
+    <Page.KeyboardAccelerators>
+        <KeyboardAccelerator Key="Escape" Invoked="OnEscapeInvoked" />
+    </Page.KeyboardAccelerators>
+
+    <Page.Resources>
+        <DataTemplate x:Key="ToolRowTemplate" x:DataType="views:DiagnosticsToolRow">
+            <Grid ColumnSpacing="10" Padding="2,4" AutomationProperties.Name="{x:Bind AccessibleName}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon
+                    FontFamily="{StaticResource NirmanFontIcons}"
+                    FontSize="11"
+                    Foreground="{x:Bind Foreground}"
+                    Glyph="{x:Bind Glyph}"
+                    VerticalAlignment="Top"
+                    Margin="0,2,0,0" />
+                <StackPanel Grid.Column="1" Spacing="1">
+                    <TextBlock Text="{x:Bind Tool}" Style="{StaticResource NirmanBodyStrongStyle}" />
+                    <TextBlock Text="{x:Bind Detail}" Style="{StaticResource NirmanCaptionStyle}" />
+                    <TextBlock Text="{x:Bind Repair}" Style="{StaticResource NirmanCaptionStyle}" />
+                </StackPanel>
+                <Border
+                    Grid.Column="2"
+                    Background="{x:Bind Background}"
+                    BorderBrush="{x:Bind Border}"
+                    Style="{StaticResource NirmanPillBorderStyle}"
+                    VerticalAlignment="Top">
+                    <TextBlock
+                        Foreground="{x:Bind Foreground}"
+                        Style="{StaticResource NirmanStateTokenStyle}"
+                        Text="{x:Bind State}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="CapabilityRowTemplate" x:DataType="views:DiagnosticsCapabilityRow">
+            <Grid ColumnSpacing="10" Padding="2,3" AutomationProperties.Name="{x:Bind AccessibleName}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="1">
+                    <TextBlock Text="{x:Bind CapabilityId}" Style="{StaticResource NirmanMonoMetaStyle}" />
+                    <TextBlock Text="{x:Bind Meaning}" Style="{StaticResource NirmanCaptionStyle}" />
+                </StackPanel>
+                <Border
+                    Grid.Column="1"
+                    Background="{x:Bind Background}"
+                    BorderBrush="{x:Bind Border}"
+                    Style="{StaticResource NirmanPillBorderStyle}"
+                    VerticalAlignment="Center">
+                    <TextBlock
+                        Foreground="{x:Bind Foreground}"
+                        Style="{StaticResource NirmanStateTokenStyle}"
+                        Text="{x:Bind State}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+    </Page.Resources>
+
+    <Grid Padding="20,16,20,20" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel MaxWidth="720" Spacing="2" HorizontalAlignment="Left">
+                <TextBlock Style="{StaticResource NirmanPageTitleStyle}" Text="Environment diagnostics" />
+                <TextBlock
+                    Style="{StaticResource NirmanCaptionStyle}"
+                    Text="Every value here is an observation from the last preflight. A missing tool is provisioned by Nirman, never handed to you as an installation guide." />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
+                <Button
+                    x:Name="RecheckButton"
+                    AutomationProperties.Name="Re-check environment"
+                    Click="OnRecheckClicked"
+                    Content="Re-check environment"
+                    Style="{StaticResource NirmanSubtleButtonStyle}"
+                    TabIndex="1" />
+                <Button
+                    x:Name="RepairButton"
+                    AutomationProperties.Name="Provision missing tools"
+                    Click="OnRepairClicked"
+                    Content="Provision missing tools"
+                    Style="{StaticResource NirmanPrimaryButtonStyle}"
+                    TabIndex="0" />
+            </StackPanel>
+        </Grid>
+
+        <!--
+            This page's own connection state: a stale or offline window says so
+            here rather than leaving the shell banner to speak for it.
+        -->
+        <controls:PageStateBand
+            x:Name="ConnectionBand"
+            Grid.Row="1"
+            Subject="Environment diagnostics connection" />
+
+        <Grid Grid.Row="2" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border Style="{StaticResource NirmanCardStyle}" Padding="12">
+                <StackPanel Spacing="4" AutomationProperties.Name="Host environment state">
+                    <TextBlock Style="{StaticResource NirmanCaptionStyle}" Text="Host environment" />
+                    <TextBlock x:Name="HostValueText" Style="{StaticResource NirmanBodyStrongStyle}" Text="Not reported" />
+                    <TextBlock x:Name="HostTokenText" Style="{StaticResource NirmanMonoMetaStyle}" Text="NOT REPORTED" />
+                </StackPanel>
+            </Border>
+
+            <Border Grid.Column="1" Style="{StaticResource NirmanCardStyle}" Padding="12">
+                <StackPanel Spacing="4" AutomationProperties.Name="Target platform state">
+                    <TextBlock Style="{StaticResource NirmanCaptionStyle}" Text="Target platform" />
+                    <TextBlock x:Name="TargetValueText" Style="{StaticResource NirmanBodyStrongStyle}" Text="Not reported" />
+                    <TextBlock x:Name="TargetTokenText" Style="{StaticResource NirmanMonoMetaStyle}" Text="NOT REPORTED" />
+                </StackPanel>
+            </Border>
+
+            <Border Grid.Column="2" Style="{StaticResource NirmanCardStyle}" Padding="12">
+                <StackPanel Spacing="4" AutomationProperties.Name="Validation platform state">
+                    <TextBlock Style="{StaticResource NirmanCaptionStyle}" Text="Validation platform" />
+                    <TextBlock x:Name="ValidationValueText" Style="{StaticResource NirmanBodyStrongStyle}" Text="Not reported" />
+                    <TextBlock x:Name="ValidationTokenText" Style="{StaticResource NirmanMonoMetaStyle}" Text="NOT REPORTED" />
+                </StackPanel>
+            </Border>
+
+            <Border Grid.Column="3" Style="{StaticResource NirmanCardStyle}" Padding="12">
+                <StackPanel Spacing="4" AutomationProperties.Name="Certification state">
+                    <TextBlock Style="{StaticResource NirmanCaptionStyle}" Text="Certification" />
+                    <TextBlock x:Name="CertificationValueText" Style="{StaticResource NirmanBodyStrongStyle}" Text="Not reported" />
+                    <TextBlock x:Name="CertificationTokenText" Style="{StaticResource NirmanMonoMetaStyle}" Text="NOT REPORTED" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <ScrollViewer
+            Grid.Row="3"
+            HorizontalScrollBarVisibility="Disabled"
+            VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="12">
+                <TextBlock
+                    x:Name="EnvironmentDetailText"
+                    Style="{StaticResource NirmanCaptionStyle}"
+                    Text="No preflight record has been read yet. Re-check the environment to classify this PC."
+                    AutomationProperties.LiveSetting="Polite" />
+
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="352" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Style="{StaticResource NirmanCardStyle}">
+                        <StackPanel Spacing="8">
+                            <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Tools" />
+                            <TextBlock
+                                Style="{StaticResource NirmanCaptionStyle}"
+                                Text="Versions come from the reported record. A tool the record does not carry is not listed rather than assumed installed." />
+                            <ListView
+                                x:Name="ToolList"
+                                AutomationProperties.Name="Tool states"
+                                ItemTemplate="{StaticResource ToolRowTemplate}"
+                                SelectionMode="None" />
+                            <TextBlock
+                                x:Name="ToolsEmptyText"
+                                Style="{StaticResource NirmanCaptionStyle}"
+                                Text="No tool observation has been reported."
+                                Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+
+                    <StackPanel Grid.Column="1" Spacing="12">
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="4">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Long paths" />
+                                <TextBlock x:Name="LongPathTokenText" Style="{StaticResource NirmanMonoMetaStyle}" Text="NOT REPORTED" />
+                                <TextBlock x:Name="LongPathDetailText" Style="{StaticResource NirmanCaptionStyle}" Text="Workspaces live under a short deterministic root, so most paths stay well inside the legacy limit." />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="4">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Security software" />
+                                <TextBlock x:Name="SecurityTokenText" Style="{StaticResource NirmanMonoMetaStyle}" Text="NOT REPORTED" />
+                                <TextBlock
+                                    x:Name="SecurityDetailText"
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="Real-time scanning over the workspace, Gradle home, or toolchain is a performance consequence, not a failure. Adding an exclusion is your decision and needs elevation." />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="4">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Hypervisor" />
+                                <TextBlock x:Name="HypervisorTokenText" Style="{StaticResource NirmanMonoMetaStyle}" Text="NOT REPORTED" />
+                                <TextBlock
+                                    x:Name="HypervisorDetailText"
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="Only one accelerator may be active. If Hyper-V, VBS, WSL2, or Sandbox runs, Nirman enables the Windows Hypervisor Platform instead of installing a driver." />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="4">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Device capabilities the emulator cannot show" />
+                                <TextBlock x:Name="ExclusionText" Style="{StaticResource NirmanCaptionStyle}" Text="NFC is not emulated and Bluetooth is only partly supported, so those features carry a recorded exclusion rather than a pass, a skip, or a failure." />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+
+                <Border Style="{StaticResource NirmanCardStyle}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Platform capabilities" />
+                        <TextBlock
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="The twenty-four capability ids of build spec §79.7, each classified per environment as AVAILABLE, REPAIRABLE, USER_REQUIRED, or UNAVAILABLE. A capability the record does not classify reads not reported." />
+                        <ListView
+                            x:Name="CapabilityList"
+                            AutomationProperties.Name="Platform capability matrix"
+                            ItemTemplate="{StaticResource CapabilityRowTemplate}"
+                            SelectionMode="None" />
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource NirmanCardStyle}">
+                    <StackPanel Spacing="6">
+                        <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Repair" />
+                        <TextBlock
+                            x:Name="RepairConsequenceText"
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="Repair provisions the exact components the manifest names into Nirman's own toolchain root and verifies every digest. It changes nothing in your PATH, JAVA_HOME, or ANDROID_HOME, and it does not adopt an SDK you installed yourself." />
+                        <TextBlock
+                            x:Name="RepairAvailabilityText"
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="Availability is read from the supervisor's command table." />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- The loading state covers the record region, so nothing shifts when it lands. -->
+        <controls:PageLoadingSkeleton x:Name="LoadingState" Grid.Row="3" />
+    </Grid>
+</Page>

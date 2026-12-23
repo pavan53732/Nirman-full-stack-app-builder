@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  One page's own connection band. It states, on the page itself, that the values
+  below are the last ones the supervisor reported, so a surface is never
+  silently showing old data while the shell banner is somewhere else. It is
+  collapsed whenever nothing is interrupted, so a healthy page gains no chrome.
+-->
+<UserControl
+    x:Class="Nirman.App.Controls.PageStateBand"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="False"
+    Visibility="Collapsed"
+    HorizontalAlignment="Stretch">
+
+    <Border
+        x:Name="BandSurface"
+        Padding="10,8"
+        BorderThickness="1"
+        CornerRadius="{StaticResource NirmanRadiusControl}">
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <FontIcon
+                x:Name="BandGlyph"
+                FontFamily="{StaticResource NirmanFontIcons}"
+                FontSize="12"
+                VerticalAlignment="Top"
+                Margin="0,2,0,0"
+                IsHitTestVisible="False" />
+
+            <StackPanel Grid.Column="1" Spacing="1">
+                <TextBlock
+                    x:Name="BandTitle"
+                    Style="{StaticResource NirmanBodyStrongStyle}"
+                    TextWrapping="Wrap" />
+                <TextBlock
+                    x:Name="BandMessage"
+                    Style="{StaticResource NirmanCaptionStyle}"
+                    TextWrapping="Wrap" />
+            </StackPanel>
+
+            <!--
+                The canonical token. It repeats the state in text, so the band
+                never depends on its tint to say what is wrong (BS §13.1).
+            -->
+            <TextBlock
+                x:Name="BandToken"
+                Grid.Column="2"
+                Style="{StaticResource NirmanStateTokenStyle}"
+                VerticalAlignment="Top"
+                Margin="0,2,0,0" />
+        </Grid>
+    </Border>
+</UserControl>

@@ -1,0 +1,17 @@
+[package]
+name = "nirman-artifacts"
+description = "ArtifactAuthority, packaging profile admission, and the local export handler (TA §57.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+nirman-evidence = { path = "../nirman-evidence" }
+nirman-policy = { path = "../nirman-policy" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

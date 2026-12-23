@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- C# projection of the nirman-ipc wire contract (TA §57.1, §57.3). This is
+       the only crate contract the host binds to. Generated bindings land with
+       M2; until then this project holds the protocol identity only. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Nirman.Ipc</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The host test project exercises the internal platform-decision helpers. -->
+    <InternalsVisibleTo Include="Nirman.Host.Tests" />
+  </ItemGroup>
+</Project>

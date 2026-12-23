@@ -1,0 +1,337 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Delivery and export (build spec §18, §78; technical architecture §83).
+
+  Two lanes that are never merged: deployment delivery, which is profile-bound
+  to APK or APK_AND_AAB, and source access, which is labelled
+  SOURCE_ACCESS_ONLY and never satisfies deployment delivery. The copy state
+  stepper is the eight-state ExportCopyState vocabulary of BS §78.2, and the
+  signing card is the ten-value SigningState vocabulary of BS §5.7.2, where only
+  INSPECTED admits release delivery.
+-->
+<Page
+    x:Class="Nirman.App.Views.DeliveryExport"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Nirman.App.Controls"
+    xmlns:views="using:Nirman.App.Views"
+    AutomationProperties.Name="Delivery and export">
+
+    <Page.KeyboardAccelerators>
+        <KeyboardAccelerator Key="Escape" Invoked="OnEscapeInvoked" />
+    </Page.KeyboardAccelerators>
+
+    <Page.Resources>
+        <DataTemplate x:Key="StateRowTemplate" x:DataType="views:ExportStateRow">
+            <Grid ColumnSpacing="10" Padding="2,3" AutomationProperties.Name="{x:Bind AccessibleName}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon
+                    FontFamily="{StaticResource NirmanFontIcons}"
+                    FontSize="11"
+                    Foreground="{x:Bind Foreground}"
+                    Glyph="{x:Bind Glyph}"
+                    VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Spacing="1">
+                    <TextBlock Text="{x:Bind Token}" Style="{StaticResource NirmanMonoMetaStyle}" />
+                    <TextBlock Text="{x:Bind Description}" Style="{StaticResource NirmanCaptionStyle}" />
+                </StackPanel>
+                <Border
+                    Grid.Column="2"
+                    Background="{x:Bind Background}"
+                    BorderBrush="{x:Bind Border}"
+                    Style="{StaticResource NirmanPillBorderStyle}"
+                    VerticalAlignment="Center">
+                    <TextBlock
+                        Foreground="{x:Bind Foreground}"
+                        Style="{StaticResource NirmanStateTokenStyle}"
+                        Text="{x:Bind Status}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="FindingRowTemplate" x:DataType="views:ExportFindingRow">
+            <Grid ColumnSpacing="10" Padding="2,3" AutomationProperties.Name="{x:Bind AccessibleName}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource NirmanMonoMetaStyle}" Text="{x:Bind FindingId}" VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Spacing="1">
+                    <TextBlock Style="{StaticResource NirmanBodyStyle}" Text="{x:Bind Summary}" />
+                    <TextBlock Style="{StaticResource NirmanCaptionStyle}" Text="{x:Bind Reason}" />
+                </StackPanel>
+                <Border
+                    Grid.Column="2"
+                    Background="{x:Bind Background}"
+                    BorderBrush="{x:Bind Border}"
+                    Style="{StaticResource NirmanPillBorderStyle}"
+                    VerticalAlignment="Center">
+                    <TextBlock
+                        Foreground="{x:Bind Foreground}"
+                        Style="{StaticResource NirmanStateTokenStyle}"
+                        Text="{x:Bind Disposition}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+    </Page.Resources>
+
+    <Grid Padding="20,16,20,20" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel MaxWidth="720" Spacing="2" HorizontalAlignment="Left">
+                <TextBlock Style="{StaticResource NirmanPageTitleStyle}" Text="Delivery and export" />
+                <TextBlock
+                    Style="{StaticResource NirmanCaptionStyle}"
+                    Text="Deployment delivery is bound to the packaging profile and proven by a verified copy. Source access is a separate lane and never counts as delivery." />
+            </StackPanel>
+
+            <controls:SegmentedTabBar
+                x:Name="LaneBar"
+                Grid.Column="1"
+                AutomationProperties.Name="Export lane"
+                GroupName="DeliveryLanes"
+                SelectionChanged="OnLaneChanged"
+                TabIndex="0"
+                VerticalAlignment="Top" />
+        </Grid>
+
+        <!--
+            This page's own connection state: a stale or offline window says so
+            here rather than leaving the shell banner to speak for it.
+        -->
+        <controls:PageStateBand
+            x:Name="ConnectionBand"
+            Grid.Row="1"
+            Subject="Delivery and export connection" />
+
+        <Grid Grid.Row="2" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border x:Name="CopyStatePill" HorizontalAlignment="Left" Style="{StaticResource NirmanPillBorderStyle}">
+                <StackPanel Orientation="Horizontal" Spacing="5">
+                    <TextBlock x:Name="CopyStateGlyph" FontFamily="{StaticResource NirmanFontIcons}" FontSize="11" VerticalAlignment="Center" />
+                    <TextBlock x:Name="CopyStateToken" Style="{StaticResource NirmanStateTokenStyle}" Text="NOT REPORTED" />
+                </StackPanel>
+            </Border>
+
+            <Border
+                x:Name="SigningStatePill"
+                Grid.Column="1"
+                HorizontalAlignment="Left"
+                Style="{StaticResource NirmanPillBorderStyle}">
+                <StackPanel Orientation="Horizontal" Spacing="5">
+                    <TextBlock x:Name="SigningStateGlyph" FontFamily="{StaticResource NirmanFontIcons}" FontSize="11" VerticalAlignment="Center" />
+                    <TextBlock x:Name="SigningStateToken" Style="{StaticResource NirmanStateTokenStyle}" Text="NOT REPORTED" />
+                </StackPanel>
+            </Border>
+
+            <TextBlock
+                x:Name="StatusDetailText"
+                Grid.Column="2"
+                Style="{StaticResource NirmanCaptionStyle}"
+                Text="No export record has been read yet."
+                VerticalAlignment="Center"
+                AutomationProperties.LiveSetting="Polite" />
+        </Grid>
+
+        <Grid Grid.Row="3" ColumnSpacing="16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="320" />
+            </Grid.ColumnDefinitions>
+
+            <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                <Grid>
+                    <StackPanel x:Name="DeploymentLane" MaxWidth="760" Spacing="12" HorizontalAlignment="Left">
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Packaging profile" />
+                                <TextBlock x:Name="PackagingProfileText" Style="{StaticResource NirmanMonoStyle}" Text="Not reported" />
+                                <TextBlock
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="An installable APK is the required deliverable. An AAB appears only when the active profile declares APK_AND_AAB." />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="6">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Artifact" />
+                                <Grid ColumnSpacing="16" RowSpacing="4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock Style="{StaticResource NirmanCaptionStyle}" Text="Artifact" />
+                                    <TextBlock x:Name="ArtifactText" Grid.Column="1" Style="{StaticResource NirmanMonoStyle}" Text="Not reported" />
+
+                                    <TextBlock Grid.Row="1" Style="{StaticResource NirmanCaptionStyle}" Text="Source revision" />
+                                    <TextBlock x:Name="RevisionText" Grid.Row="1" Grid.Column="1" Style="{StaticResource NirmanMonoStyle}" Text="Not reported" />
+
+                                    <TextBlock Grid.Row="2" Style="{StaticResource NirmanCaptionStyle}" Text="Source hash" />
+                                    <TextBlock x:Name="SourceHashText" Grid.Row="2" Grid.Column="1" Style="{StaticResource NirmanMonoStyle}" Text="Not reported" />
+
+                                    <TextBlock Grid.Row="3" Style="{StaticResource NirmanCaptionStyle}" Text="Destination hash" />
+                                    <TextBlock x:Name="DestinationHashText" Grid.Row="3" Grid.Column="1" Style="{StaticResource NirmanMonoStyle}" Text="Not reported" />
+                                </Grid>
+                                <TextBlock
+                                    x:Name="DestinationText"
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="The destination is chosen when an export is requested." />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Copy state" />
+                                <TextBlock
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="The eight canonical copy states. UNKNOWN means a copy may have partially completed, and it is reconciled before any retry." />
+                                <ListView
+                                    x:Name="CopyStateList"
+                                    AutomationProperties.Name="Export copy state"
+                                    ItemTemplate="{StaticResource StateRowTemplate}"
+                                    SelectionMode="None" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Signing" />
+                                <TextBlock
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="Only INSPECTED admits release delivery: a signature must be observed on the packaged artifact and inspected against its binding." />
+                                <ListView
+                                    x:Name="SigningStateList"
+                                    AutomationProperties.Name="Signing state"
+                                    ItemTemplate="{StaticResource StateRowTemplate}"
+                                    SelectionMode="None" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Software bill of materials" />
+                                <TextBlock x:Name="SbomStateText" Style="{StaticResource NirmanMonoStyle}" Text="Not reported" />
+                                <TextBlock
+                                    x:Name="SbomDetailText"
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="Every promoted artifact records a reproducible SBOM." />
+                                <TextBlock Style="{StaticResource NirmanPaneTitleStyle}" Text="Findings" />
+                                <ListView
+                                    x:Name="FindingList"
+                                    AutomationProperties.Name="Security and dependency findings"
+                                    ItemTemplate="{StaticResource FindingRowTemplate}"
+                                    SelectionMode="None" />
+                                <TextBlock
+                                    x:Name="FindingsEmptyText"
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="No finding has been reported for this artifact."
+                                    Visibility="Collapsed" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel
+                        x:Name="SourceLane"
+                        MaxWidth="760"
+                        Spacing="12"
+                        HorizontalAlignment="Left"
+                        Visibility="Collapsed">
+                        <Border Style="{StaticResource NirmanCardStyle}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Source access" />
+                                <TextBlock Style="{StaticResource NirmanMonoStyle}" Text="SOURCE_ACCESS_ONLY" />
+                                <TextBlock
+                                    Style="{StaticResource NirmanBodyStyle}"
+                                    Text="A workspace, ZIP, or Git export gives you the project source and a synthesized README with the exact Gradle commands and SDK targets. It creates no deployment evidence and does not advance Android completion." />
+                                <TextBlock
+                                    Style="{StaticResource NirmanCaptionStyle}"
+                                    Text="Source access and deployment delivery are separate outcomes. A verified source copy never substitutes for the required APK." />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+            </ScrollViewer>
+
+            <StackPanel Grid.Column="1" Spacing="12" VerticalAlignment="Top">
+                <Border Style="{StaticResource NirmanCardStyle}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Actions" />
+                        <Button
+                            x:Name="ExportButton"
+                            HorizontalAlignment="Stretch"
+                            AutomationProperties.Name="Export artifact"
+                            Click="OnExportClicked"
+                            Content="Export artifact"
+                            Style="{StaticResource NirmanPrimaryButtonStyle}"
+                            TabIndex="1" />
+                        <Button
+                            x:Name="RetryButton"
+                            HorizontalAlignment="Stretch"
+                            AutomationProperties.Name="Retry export"
+                            Click="OnRetryClicked"
+                            Content="Retry export"
+                            Style="{StaticResource NirmanSubtleButtonStyle}"
+                            TabIndex="2" />
+                        <Button
+                            x:Name="ReconcileButton"
+                            HorizontalAlignment="Stretch"
+                            AutomationProperties.Name="Reconcile destination"
+                            Click="OnReconcileClicked"
+                            Content="Reconcile destination"
+                            Style="{StaticResource NirmanSubtleButtonStyle}"
+                            TabIndex="3" />
+                        <TextBlock
+                            x:Name="ActionAvailabilityText"
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="Availability is read from the supervisor's command table." />
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource NirmanCardStyle}">
+                    <StackPanel Spacing="6">
+                        <TextBlock Style="{StaticResource NirmanSectionTitleStyle}" Text="Delivery admission" />
+                        <TextBlock
+                            x:Name="AdmissionText"
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="A deployment export is admitted only with a verified artifact, a matching packaging profile, and a local filesystem destination." />
+                        <TextBlock
+                            x:Name="ReleaseAdmissionText"
+                            Style="{StaticResource NirmanCaptionStyle}"
+                            Text="Release delivery is not admitted until signing is INSPECTED." />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Grid>
+
+        <!-- The loading state covers the record region, so nothing shifts when it lands. -->
+        <controls:PageLoadingSkeleton x:Name="LoadingState" Grid.Row="3" />
+    </Grid>
+</Page>

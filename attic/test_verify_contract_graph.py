@@ -392,7 +392,7 @@ CASES = {
 
     # ---- residue audit: command count, stack residue, emulator wording, ADR-037 scope, heading uniqueness
     "command registry count overstated again": (
-        BS, "complete set of twenty-nine canonical command kinds", "complete set of thirty command kinds",
+        BS, "complete set of thirty canonical command kinds", "complete set of thirty-one command kinds",
         "semantic documentation"),
     "intelligence contract loses all of its clauses": (
         BS,
@@ -2225,6 +2225,19 @@ CASES = {
         SCHEMAS,
         "- quorumCount\n- joinPolicy: ALL | ANY | QUORUM(n) | OPTIONAL\n- joinRevision",
         "- joinPolicy: ALL | ANY | QUORUM(n) | OPTIONAL",
+        "semantic documentation"),
+    # ADR-268: the node-level QUORUM threshold. The block line and the owner
+    # section's rule are locked together, and the dotted citation in BS §80.5.4
+    # is what makes a dropped field a schema-field-reference defect as well.
+    "§1.60 TaskNode loses its node-level QUORUM threshold": (
+        SCHEMAS,
+        "- joinPolicy: ALL | ANY | QUORUM | OPTIONAL\n- quorumCount: integer?\n",
+        "- joinPolicy: ALL | ANY | QUORUM | OPTIONAL\n",
+        "semantic documentation"),
+    "§80.5.4 cites a TaskNode threshold field the block does not carry": (
+        BS,
+        "TaskNode.quorumCount is the node-level quorum threshold",
+        "TaskNode.quorumThreshold is the node-level quorum threshold",
         "semantic documentation"),
     "§57.11.2 downgrades to an exactly-once claim": (
         TA,

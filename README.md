@@ -8,16 +8,16 @@ Nirman is a **Windows-first desktop application** that lets a user describe an A
 
 ## Read this first if you are an agent
 
-This repository is currently a specification and documentation test suite. The committed tree contains no product implementation, and no capability is certified. A local working tree may additionally hold uncommitted development sources (for example a Rust workspace under `crates/`, a WinUI 3 host under `host/`, and Android fixtures under `fixtures/`); those are not part of the repository, are not certified, and raise no capability status. The documentation verifier and test harness are present in `tools/` and are executable locally; this repository does not itself evidence a current certification run.
+This repository is in the Implementation Phase (ADR-269): the canonical documents are the binding blueprint and the implementation under `crates/` and `host/` is built against them. The committed tree still contains no product implementation, and no capability is certified; a working tree may hold the development sources (a Rust workspace under `crates/`, a WinUI 3 host under `host/`, and Android fixtures under `fixtures/`) that are not certified and raise no capability status. Local certification is `tools/verify.sh` and `tools/verify.ps1` (ADR-204); the documentation verifier and its mutation harness are archived under `attic/` (ADR-269), and this repository does not itself evidence a current certification run.
 
 If you are an AI agent operating on this repository, read `AGENTS.md` in full before acting. It is the binding rulebook. In particular:
 
 1. **Scope first.** Nirman is a Windows desktop application. Its generated target is Android only. Do not add web, PWA, Windows-app, container, Docker, VM, or WSL targets. Do not narrow the Android technology choice to a fixed template — the user describes the app; the resolver selects the technology.
 2. **Authority is deterministic, not yours.** You propose. The model, worker, skill, or verifier does not grant permissions, mutate authoritative state, promote artifacts, bypass policy, or mark work complete. Consult `AGENTS.md` §3 (Core authority rule) and the canonical documents.
-3. **Specification-only work & AI blueprint.** All 28 registered capabilities are `PLANNED`. The active phase is strictly documentation and architectural perfection. These canonical specifications are authored specifically to serve as complete, unambiguous blueprints for AI agents to implement Nirman end-to-end without guesswork or hallucinations. Do not report any capability as `SUPPORTED`, `IMPLEMENTED`, or `verified` without its full contract chain, validation path, recovery behavior, and fixture evidence. Documentation certification (the verifier in `tools/`) proves document structure and graph consistency only — not runtime behavior.
+3. **Blueprint-first implementation & AI blueprint.** All 28 registered capabilities are `PLANNED`. The canonical specifications are authored specifically to serve as complete, unambiguous blueprints for AI agents to implement Nirman end-to-end without guesswork or hallucinations, and the implementation is reconciled with them continuously. Do not report any capability as `SUPPORTED`, `IMPLEMENTED`, or `verified` without its full contract chain, validation path, recovery behavior, and fixture evidence. Local certification proves that the implementation builds and that its tests pass; only runtime evidence on the matching validation environment promotes a capability, preview, or artifact.
 4. **Document precedence.** Accepted ADRs (`nirman-adrs.md`) → build spec (normative contracts) → technical architecture (protocols, implementation semantics) → milestone document (sequencing/exit gates) → README (explanatory only, never creates or weakens a contract) → AGENTS.md (agent rules, cannot override product contracts). A `nirman-schemas.md` block carries the precedence of the section on its owner line; `INDEX.md` and `GLOSSARY.md` carry none.
 5. **No account, no hosted platform.** Do not introduce mandatory logins, subscriptions, hosted platforms, or cloud execution dependencies for Nirman itself (build spec §1.5, ADR-205).
-6. **Commit hygiene.** Make the smallest coherent change. Run `tools/verify_contract_graph.py` and `tools/test_verify_contract_graph.py` before committing documentation changes. One work item per commit. Never commit secrets, generated credentials, or unrelated files. Push only when explicitly requested.
+6. **Commit hygiene.** Make the smallest coherent change. Run `tools/verify.sh` (or `tools/verify.ps1` on Windows) before committing. One work item per commit. Never commit secrets, generated credentials, or unrelated files. Push only when explicitly requested.
 7. **No private chain-of-thought.** Do not persist or display raw reasoning. Retain only structured artifacts: strategy summaries, evidence references, hypotheses, confidence, and recovery decisions.
 
 Before any change, inspect the current branch, working tree, relevant canonical sections, and existing contracts. Before completion, verify the actual diff and filesystem, run relevant checks, and state limitations honestly.
@@ -85,7 +85,7 @@ An earlier working tree held a pre-migration prototype built on React, Vite, Typ
 | SQLite durable ledger | Specified; no certified implementation |
 | Android synthesis, build, preview, and delivery | Specified; no certified implementation |
 | All 28 registered capabilities | `PLANNED` (BS §5.7 registry; §5.6 is the coverage matrix) |
-| Documentation verifier and mutation harness | Present in tools/ (verify_contract_graph.py and test_verify_contract_graph.py); certification requires an actual clean verifier and conformance run with zero defects — the repository does not itself evidence a run |
+| Local certification pipeline | Present in tools/ (verify.sh and verify.ps1); certification requires an actual clean run with zero defects — the repository does not itself evidence a run |
 | Local uncommitted development sources | May exist in a working tree (Rust workspace, WinUI 3 host, Android fixtures) but are not part of the repository and are not certified; they raise no capability status |
 | Windows `.exe` release | Not produced |
 
@@ -341,18 +341,18 @@ Host environment, target platform, validation platform, and certification status
 | [`nirman-adrs.md`](nirman-adrs.md) | Every architecture decision record (ADR): decision, rationale, consequences, supersession history, and reversal triggers |
 | [`nirman-decisions.md`](nirman-decisions.md) | The decision process: status values, ADR format, and review rules |
 | [`GLOSSARY.md`](GLOSSARY.md) | Terminology with a pointer to each term's defining section; reference only |
-| [`INDEX.md`](INDEX.md) | Generated navigation (section map, contract → authority, schema → location, milestone → section, ADR ranges); regenerate with `python3 tools/verify_contract_graph.py --emit-index` |
+| [`INDEX.md`](INDEX.md) | Generated navigation (section map, contract → authority, schema → location, milestone → section, ADR ranges); frozen generated reference, no longer regenerated (ADR-269) |
 | [`crates/nirman-skills/skills/`](crates/nirman-skills/skills/) | The v1 skill instruction bodies (`SKILL.md`) with their `skill.json` manifests (BS §79.7); the skill runtime itself is not implemented |
-| [`tools/verify_contract_graph.py`](tools/verify_contract_graph.py) | Documentation contract-graph and semantic certification tool |
-| [`tools/test_verify_contract_graph.py`](tools/test_verify_contract_graph.py) | Mutation and conformance test harness for the documentation verifier |
+| [`tools/verify.ps1`](tools/verify.ps1) / [`tools/verify.sh`](tools/verify.sh) | Local certification entry point (ADR-204) |
+| [`attic/`](attic/README.md) | Retired documentation-phase tooling, preserved for reference and restorable (ADR-269) |
 
 ### Paths referenced by the specification but not yet present
 
-The canonical documents describe a repository layout that implementation will create. No runtime code is committed to this repository: `Cargo.toml`, `crates/` beyond the skill instruction bodies, `apps/desktop/`, `tests/`, `fixtures/`, and `config/` are absent from it; a local working tree may hold uncommitted copies that are not certified. The documentation verifier, its mutation harness, and the local certification entry points are present in `tools/` (`verify_contract_graph.py`, `test_verify_contract_graph.py`, `verify.sh`, and `verify.ps1`). Other runtime paths are design targets, not repository contents.
+The canonical documents describe a repository layout that implementation now fills. The runtime code lives in `crates/` (Rust workspace) and `host/` (WinUI 3 solution), with fixtures in `fixtures/`; a local working tree may also hold uncommitted copies that are not certified. Local certification is the entry point pair `tools/verify.sh` and `tools/verify.ps1` (ADR-204). The retired documentation verifier and its mutation harness are archived under `attic/` with restoration instructions (ADR-269).
 
 ## Verification
 
-The documentation verifier (`tools/verify_contract_graph.py`) and its mutation and conformance harness (`tools/test_verify_contract_graph.py`) are present in `tools/` and actively executed.
+Local certification (`tools/verify.sh`, `tools/verify.ps1`) runs the foundation, Rust, host, fixture, and security-baseline gates and reports `CERTIFICATION: LOCAL_CERTIFICATION_PASS`, `LOCAL_CERTIFICATION_FAIL`, or `LOCAL_CERTIFICATION_INCOMPLETE` (ADR-204).
 
 The certification chain is established directly from the actual working-tree files:
 ```text
@@ -363,7 +363,7 @@ actual files
 → documented result
 ```
 
-The verifier executes the twelve §67.11 contract-graph checks in both traversal directions, plus document-structure checks and semantic documentation linting; the structure checks are additional to, not counted among, the twelve. Certification claims require actual, clean execution of `python tools/verify_contract_graph.py .` and `python tools/test_verify_contract_graph.py`. A verifier that is absent or that silently no-ops produces no evidence; certification requires full automated verification with zero defects.
+The certification pipeline builds and tests the Rust workspace and the WinUI host, checks the Cargo workspace foundation and the fixture inventory, and runs the tracked-secret security baseline. A gate that is absent or that silently no-ops produces no evidence; certification requires an actual clean run with zero defects. Until ADR-269 the documentation contract-graph verifier and its mutation battery ran as two additional gates; they are archived under `attic/` and are no longer part of certification.
 
 Commit only the intended coherent change. Never commit secrets, raw credentials, keystore material, temporary migration scripts, unrelated files, or unreviewed generated artifacts. Push only when explicitly requested, then fetch the remote and verify that local `HEAD` and `origin/main` match.
 

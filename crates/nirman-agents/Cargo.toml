@@ -1,0 +1,15 @@
+[package]
+name = "nirman-agents"
+description = "AgentReasoningEngine and the worker end of WorkerConnection; linked by NirmanWorker.exe only (TA §57.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nirman-domain = { path = "../nirman-domain" }
+nirman-worker-ipc = { path = "../nirman-worker-ipc" }
+
+[lints]
+workspace = true

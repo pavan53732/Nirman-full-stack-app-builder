@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>Nirman.Host.Tests</RootNamespace>
+    <!-- Test names read as sentences; CA1707 is a naming rule for public API,
+         not for test methods. CA1861's allocation advice is for hot paths, not
+         for one-shot assertion payloads in tests. -->
+    <NoWarn>$(NoWarn);CA1707;CA1861</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Nirman.Core\Nirman.Core.csproj" />
+    <ProjectReference Include="..\..\src\Nirman.Ipc\Nirman.Ipc.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The presentation projections are deliberately WinUI-free so they can
+         be unit tested here without hosting the WinUI application. They are
+         compiled into this test assembly from the App project's source. -->
+    <Compile Include="..\..\src\Nirman.App\Presentation\*.cs" Link="Presentation\%(Filename)%(Extension)" />
+    <!-- The client-local preference and cursor stores and the event
+         subscription loop are plain BCL; they are compiled here so their
+         durability and gap-detection rules are covered without a supervisor. -->
+    <Compile Include="..\..\src\Nirman.App\Services\UiPreferencesStore.cs" Link="Services\%(Filename)%(Extension)" />
+    <Compile Include="..\..\src\Nirman.App\Services\EventCursorFileStore.cs" Link="Services\%(Filename)%(Extension)" />
+    <Compile Include="..\..\src\Nirman.App\Services\SupervisorEventSubscription.cs" Link="Services\%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

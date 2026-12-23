@@ -23,8 +23,8 @@
 #   2  usage error
 #
 # Usage: tools\verify.ps1 [-Quick]
-#   -Quick  skip the documentation conformance (mutation) harness, which is the
-#           slowest gate. The default run always executes it.
+#   -Quick  accepted for compatibility; the documentation conformance harness
+#           it used to skip is retired (ADR-269), so it changes nothing today.
 
 [CmdletBinding()]
 param(
@@ -102,25 +102,11 @@ Write-Output "root: $Root"
 Write-Output ("python: " + $(if ($Python) { $Python } else { '<none>' }))
 Write-Output ""
 
-# ---------------------------------------------------------------- documentation
-if (-not $Python) {
-    Record 'documentation' 'USER_REQUIRED' 'no python interpreter found on PATH'
-} else {
-    Invoke-GateSequence 'documentation' @(
-        @{ Exe = $Python; Arguments = @('tools/verify_contract_graph.py', '.') }
-    )
-}
-
-# --------------------------------------------------- documentation conformance
-if (-not $Python) {
-    Record 'documentation-conformance' 'USER_REQUIRED' 'no python interpreter found on PATH'
-} elseif ($Quick) {
-    Record 'documentation-conformance' 'UNAVAILABLE' 'skipped by -Quick'
-} else {
-    Invoke-GateSequence 'documentation-conformance' @(
-        @{ Exe = $Python; Arguments = @('tools/test_verify_contract_graph.py') }
-    )
-}
+# The documentation contract-graph gates (verify_contract_graph.py and its
+# mutation battery) are coding-phase-retired: they are archived under attic/
+# and are not part of the local certification pipeline. This script certifies
+# the implementation: workspace foundation, Rust, host, fixtures and the
+# security baseline.
 
 # -------------------------------------------------------------------- foundation
 # M0 foundation: the Cargo workspace must exist and parse; the module-boundary
