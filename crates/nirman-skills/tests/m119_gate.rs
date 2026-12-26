@@ -51,7 +51,10 @@ fn derived_load_set() -> BTreeSet<String> {
         .collect()
 }
 
-fn environment(fingerprint: &str, capabilities: &[(&str, CapabilityState)]) -> EnvironmentCapabilityRecord {
+fn environment(
+    fingerprint: &str,
+    capabilities: &[(&str, CapabilityState)],
+) -> EnvironmentCapabilityRecord {
     EnvironmentCapabilityRecord {
         environment_id: "env-1".to_owned(),
         host_platform: "windows".to_owned(),
@@ -157,11 +160,7 @@ fn revoked_and_unscanned_built_in_packages_are_not_invocable() {
         .expect("built-in skill present")
         .manifest();
     ledger.install(SkillPackage::from_manifest(
-        manifest,
-        "SCANNED",
-        "REVOKED",
-        true,
-        "t1",
+        manifest, "SCANNED", "REVOKED", true, "t1",
     ));
     assert_eq!(
         select(&registry, &ledger, &host, "environment-preflight").decision,
@@ -208,10 +207,7 @@ fn invocation_records_survive_reload_and_fingerprint_change_invalidates_them() {
         .record_invocation(invocation)
         .expect("invocation records");
 
-    let path = std::env::temp_dir().join(format!(
-        "nirman-m119-gate-{}.json",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("nirman-m119-gate-{}.json", std::process::id()));
     let _ = fs::remove_file(&path);
     ledger.save(&path).expect("ledger saves");
     let mut reloaded = SkillLedger::load(&path).expect("ledger loads");
@@ -223,8 +219,11 @@ fn invocation_records_survive_reload_and_fingerprint_change_invalidates_them() {
     assert_eq!(stored.environment_fingerprint, "fingerprint-a");
     assert!(stored.is_valid());
 
-    let invalidated =
-        reloaded.invalidate_dependent_invocations(Some("fingerprint-b"), None, "environment fingerprint changed");
+    let invalidated = reloaded.invalidate_dependent_invocations(
+        Some("fingerprint-b"),
+        None,
+        "environment fingerprint changed",
+    );
     assert_eq!(invalidated, vec![invocation_id.clone()]);
     reloaded.save(&path).expect("ledger saves invalidated");
     let after = SkillLedger::load(&path).expect("ledger loads invalidated");
