@@ -116,13 +116,29 @@ token_enum! {
     }
 }
 
+/// One `check_bindings` record of a `ValidationPlan` (TA §58.9): a mandatory
+/// check bound to exactly one skill-resolution outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidationCheckBinding {
+    /// `check_id` field of the record: the mandatory check it binds.
+    pub check_id: String,
+    /// `skill_id` field of the record: the resolved `SkillPackage.skillId`.
+    pub skill_id: Option<String>,
+    /// `outcome` field of the record: the canonical `SkillAdmission.decision`
+    /// token (`ADMITTED`, `BLOCKED`, `NOT_FOUND`, `NOT_INVOCABLE`,
+    /// `NOT_APPLICABLE`).
+    pub outcome: String,
+    /// `justification` field of the record: recorded for `NOT_APPLICABLE`.
+    pub justification: Option<String>,
+}
+
 /// The validation plan (schema §2.49; TA §58.9).
 ///
 /// This block spells its fields in snake_case, so the record does too.
-/// `check_bindings` and `unresolved_mandatory_checks` carry canonical
-/// references only: TA §58.9 fixes their semantics (a mandatory check bound to
-/// exactly one skill-resolution outcome, or its canonical incomplete state) but
-/// not the payload field names, so this record does not invent them (GAP).
+/// `check_bindings` entries are JSON-encoded `ValidationCheckBinding` records;
+/// `unresolved_mandatory_checks` entries are JSON-encoded records carrying
+/// `check_id` and the canonical incomplete `outcome`, or a bare check id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidationPlan {
@@ -150,12 +166,11 @@ pub struct ValidationPlan {
     pub stop_conditions: Vec<String>,
     /// `evidence_requirements` field of the canonical record.
     pub evidence_requirements: Vec<String>,
-    /// `check_bindings` field of the canonical record: one canonical reference
-    /// per mandatory check (GAP: payload shape not field-specified).
+    /// `check_bindings` field of the canonical record: one
+    /// `ValidationCheckBinding` JSON record per mandatory check.
     pub check_bindings: Vec<String>,
     /// `unresolved_mandatory_checks` field of the canonical record: check ids
-    /// with no admitted skill, each carrying its canonical incomplete state
-    /// (GAP: payload shape not field-specified).
+    /// with no admitted skill, each carrying its canonical incomplete state.
     pub unresolved_mandatory_checks: Vec<String>,
 }
 
@@ -174,6 +189,45 @@ impl ValidationPlan {
             .chain(&self.focused_checks)
             .chain(&self.expanded_checks)
             .map(String::as_str)
+    }
+
+    /// Whether the plan names `check_id` in one of its three check lists.
+    pub fn declares_check(&self, check_id: &str) -> bool {
+        self.mandatory_check_ids().any(|id| id == check_id)
+    }
+
+    /// The `check_bindings` record bound to `check_id`, if one exists.
+    pub fn check_binding(&self, check_id: &str) -> Option<ValidationCheckBinding> {
+        self.check_bindings.iter().find_map(|entry| {
+            let binding: ValidationCheckBinding = serde_json::from_str(entry).ok()?;
+            (binding.check_id == check_id).then_some(binding)
+        })
+    }
+
+    /// Whether `check_id` is listed among the plan's unresolved mandatory checks.
+    pub fn is_check_unresolved(&self, check_id: &str) -> bool {
+        self.unresolved_mandatory_checks.iter().any(|entry| {
+            match serde_json::from_str::<serde_json::Value>(entry) {
+                Ok(value) => value
+                    .get("check_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|id| id == check_id)
+                    .unwrap_or(false),
+                Err(_) => entry == check_id,
+            }
+        })
+    }
+
+    /// Whether `check_id` is declared, not outstanding, and bound to an
+    /// `ADMITTED` skill-resolution outcome (TA §58.9). Only an admitted
+    /// declared check supports a `VERIFIED` validation verdict.
+    pub fn check_is_admitted(&self, check_id: &str) -> bool {
+        self.declares_check(check_id)
+            && !self.is_check_unresolved(check_id)
+            && self
+                .check_binding(check_id)
+                .map(|binding| binding.outcome == "ADMITTED")
+                .unwrap_or(false)
     }
 }
 

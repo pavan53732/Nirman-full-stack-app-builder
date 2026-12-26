@@ -539,6 +539,16 @@
                                     AutomationProperties.Name="Validation arguments"
                                     Header="Arguments"
                                     PlaceholderText="e.g. testDebugUnitTest --stacktrace" />
+                                <TextBox
+                                    x:Name="CheckIdBox"
+                                    AutomationProperties.Name="Declared check id"
+                                    Header="Check id (optional)"
+                                    PlaceholderText="e.g. unit-tests" />
+                                <TextBox
+                                    x:Name="PlanIdBox"
+                                    AutomationProperties.Name="Declared validation plan id"
+                                    Header="Validation plan id (optional)"
+                                    PlaceholderText="e.g. plan-1" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button
                                         x:Name="RunValidationButton"

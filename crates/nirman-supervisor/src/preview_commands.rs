@@ -27,8 +27,16 @@
 
 use std::collections::VecDeque;
 
+use nirman_android::build::StdProcessRunner;
+use nirman_android::device::{
+    AndroidDeviceAdapter, DeviceAdapterConfig, DeviceDescriptor, EmulatorDeviceAdapter, SystemClock,
+};
 use nirman_control_plane::{Ledger, LedgerError};
-use nirman_domain::ids::{CheckpointId, EvidenceId, PreviewId};
+use nirman_domain::ids::{CheckpointId, EvidenceId, PreviewId, TaskId};
+use nirman_evidence::{
+    BuildGateRecord, CommandOrSource, EvidenceCaptureContext, EvidenceProvenance, EvidenceRecord,
+    EvidenceResult, EvidenceType, GateStage, ValidationOutcome,
+};
 use nirman_preview::{
     CandidateCurrentness, CandidateIdentity, CandidatePromotion, FrameBinding, LaunchLifecycle,
     LaunchRefusal, LaunchSession, PreviewAuthorityState, PreviewCoordinator, PreviewLabel,
@@ -38,7 +46,7 @@ use nirman_preview::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::evidence_projection::{EvidenceProjectionError, evidence_graph};
+use crate::evidence_projection::{EvidenceProjectionError, evidence_graph, record_evidence};
 use crate::orchestration::{
     CoordinationError, now_epoch_seconds, optional_number, optional_text, text, text_list,
 };
@@ -718,17 +726,17 @@ pub fn start_at(
 
     let mut coordinator = PreviewCoordinator::new(project_id, &task_id);
     coordinator.start_revision(request.to_request());
-    let record = PreviewSessionRecord {
+    let mut record = PreviewSessionRecord {
         project_id: project_id.to_owned(),
-        task_id,
-        preview_revision_id,
+        task_id: task_id.clone(),
+        preview_revision_id: preview_revision_id.clone(),
         request,
         artifact_id,
         artifact_fingerprint,
         android_profile,
         toolchain_lock_id: technology_plan_version,
-        device_id: session.device_id,
-        emulator_session_id: session.emulator_session_id,
+        device_id: session.device_id.clone(),
+        emulator_session_id: session.emulator_session_id.clone(),
         stage: PreviewStage::RequestAuthorized.as_str().to_owned(),
         authority_state: coordinator.authority_state().map(state_token),
         launch: None,
@@ -745,7 +753,57 @@ pub fn start_at(
         coordinator.execution_truth(),
         now,
     )?;
-    Ok(json!({ "preview": record.view(coordinator.execution_truth()) }))
+
+    if let (Some(apk_path), Some(package_id), Some(activity), Some(adb_path)) = (
+        optional_text(payload, "apkPath"),
+        optional_text(payload, "packageId"),
+        optional_text(payload, "activity"),
+        optional_text(payload, "adbPath"),
+    ) {
+        let workspace_dir = optional_text(payload, "workspaceRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let adapter_record = nirman_android::device::AndroidDeviceAdapterRecord::emulator(
+            "nirman-emulator-adapter",
+            "1.0.0",
+        );
+        let config = DeviceAdapterConfig::new(
+            adapter_record,
+            std::path::PathBuf::from(adb_path),
+            workspace_dir,
+            format!("api-{}", session.api_level),
+            record.toolchain_lock_id.clone(),
+            package_id,
+        )
+        .map_err(|error| CoordinationError::Conflict {
+            code: "DEVICE_ADAPTER_CONFIG_INVALID",
+            message: format!("invalid device adapter config: {error}"),
+        })?;
+        let mut adapter =
+            EmulatorDeviceAdapter::new(StdProcessRunner, Box::new(SystemClock), config);
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(session.api_level),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        record = execute_device_pipeline_with(
+            ledger,
+            project_id,
+            &task_id,
+            &preview_revision_id,
+            &mut adapter,
+            descriptor,
+            apk_path,
+            package_id,
+            activity,
+            now,
+        )?;
+    }
+
+    let truth = restore(&record)?.execution_truth();
+    Ok(json!({ "preview": record.view(truth) }))
 }
 
 /// Serve `preview.stop` (BS §76.1, §69.5).
@@ -979,6 +1037,306 @@ pub fn promote_at(
             ),
         }),
     }
+}
+
+/// Drive an authorized preview session through `AndroidDeviceAdapter`
+/// (`acquire` -> `wait_ready` -> `install` -> `launch`), recording bound
+/// `EvidenceRecord`s, `BuildGateRecord`s, and `PreviewStage::RunningObserved`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+    preview_revision_id: &str,
+    adapter: &mut A,
+    descriptor: DeviceDescriptor,
+    apk_path: &str,
+    package_id: &str,
+    activity: &str,
+    now: u64,
+) -> Result<PreviewSessionRecord, CoordinationError> {
+    let current = preview_session(ledger, project_id, task_id)?.ok_or_else(|| {
+        CoordinationError::Conflict {
+            code: "NO_PREVIEW_SESSION",
+            message: format!("task '{task_id}' has no preview session"),
+        }
+    })?;
+    if current.preview_revision_id != preview_revision_id {
+        return Err(CoordinationError::Conflict {
+            code: "PREVIEW_REVISION_CHANGED",
+            message: format!(
+                "task '{task_id}' is previewing '{}', not '{preview_revision_id}'",
+                current.preview_revision_id
+            ),
+        });
+    }
+    let session = live_managed_device_session(ledger, project_id, Some(&current.device_id), now)?
+        .ok_or_else(|| CoordinationError::Capability {
+        code: "DEVICE_SESSION_LOST",
+        message: format!(
+            "managed emulator session '{}' is no longer live",
+            current.emulator_session_id
+        ),
+    })?;
+    if session.emulator_session_id != current.emulator_session_id {
+        return Err(CoordinationError::Capability {
+            code: "DEVICE_SESSION_CHANGED",
+            message: format!(
+                "live session '{}' does not match preview session '{}'",
+                session.emulator_session_id, current.emulator_session_id
+            ),
+        });
+    }
+
+    if let Err(error) = adapter.acquire(descriptor) {
+        let reason = format!("device acquisition failed: {error}");
+        let _ = invalidate_on_device_loss(
+            ledger,
+            project_id,
+            task_id,
+            &current.emulator_session_id,
+            &reason,
+            now,
+        );
+        return Err(CoordinationError::Capability {
+            code: "DEVICE_ACQUISITION_FAILED",
+            message: reason,
+        });
+    }
+    if let Err(error) = adapter.wait_ready(30_000) {
+        let reason = format!("device did not become ready: {error}");
+        let _ = invalidate_on_device_loss(
+            ledger,
+            project_id,
+            task_id,
+            &current.emulator_session_id,
+            &reason,
+            now,
+        );
+        return Err(CoordinationError::Capability {
+            code: "DEVICE_NOT_READY",
+            message: reason,
+        });
+    }
+
+    let install = adapter.install(apk_path).map_err(|error| {
+        let reason = format!("apk install failed: {error}");
+        let _ = invalidate_on_device_loss(
+            ledger,
+            project_id,
+            task_id,
+            &current.emulator_session_id,
+            &reason,
+            now,
+        );
+        CoordinationError::Capability {
+            code: "DEVICE_INSTALL_FAILED",
+            message: reason,
+        }
+    })?;
+    let install_obs = adapter.observation().clone();
+    let install_evidence_id = format!("evidence-install-{task_id}-{now}");
+    let mut install_evidence = EvidenceRecord::from_observation(
+        EvidenceId::new(install_evidence_id.clone()),
+        TaskId::new(task_id),
+        task_id,
+        EvidenceType::DeviceResult,
+        CommandOrSource::command(format!("adb install {apk_path}")),
+        if install.installed {
+            EvidenceResult::Passed
+        } else {
+            EvidenceResult::Failed
+        },
+        EvidenceCaptureContext::new(
+            format!("device.install:{now}"),
+            format!("preview.install:{preview_revision_id}"),
+            current.emulator_session_id.clone(),
+            current.request.project_revision_id.clone(),
+            "nirman-preview-device-1",
+            current.artifact_fingerprint.clone(),
+        ),
+    )
+    .map_err(|error| CoordinationError::Conflict {
+        code: "EVIDENCE_CAPTURE_REFUSED",
+        message: error.to_string(),
+    })?;
+    install_evidence.environment_identity_id = Some(current.device_id.clone());
+    install_evidence.captured_at = install.install_timestamp;
+    record_evidence(
+        ledger,
+        project_id,
+        &install_evidence,
+        EvidenceProvenance::Observed,
+    )
+    .map_err(|error| CoordinationError::Conflict {
+        code: "EVIDENCE_RECORD_FAILED",
+        message: error.to_string(),
+    })?;
+    let _ = ledger.record_build_gate(
+        project_id,
+        task_id,
+        &BuildGateRecord {
+            gate_id: format!("gate-install-{task_id}-{now}"),
+            stage: GateStage::Install,
+            platform: "android".to_owned(),
+            environment_id: current.device_id.clone(),
+            revision: current.request.project_revision_id.clone(),
+            command_or_operation_ref: format!("adb install {apk_path}"),
+            evidence_ids: vec![install_evidence.evidence_id.clone()],
+            result: if install.installed {
+                ValidationOutcome::Verified
+            } else {
+                ValidationOutcome::Failed
+            },
+            recorded_at: install.install_timestamp.max(1),
+        },
+    );
+
+    if current.pipeline_stage() == Some(PreviewStage::RequestAuthorized) {
+        record_device_observation(
+            ledger,
+            project_id,
+            task_id,
+            &DeviceObservation::BuildObserved,
+            now,
+        )?;
+    }
+    let after_install = record_device_observation(
+        ledger,
+        project_id,
+        task_id,
+        &DeviceObservation::InstallObserved {
+            launch_session_id: format!("launch-{task_id}-{now}"),
+            external_effect_id: format!("effect-install-{task_id}-{now}"),
+            runtime_observation_id: install_obs.runtime_session_id,
+            device_state_fingerprint: install_obs.application_state_fingerprint,
+        },
+        now,
+    )?;
+
+    let launch = adapter.launch(package_id, activity).map_err(|error| {
+        let reason = format!("app launch failed: {error}");
+        let _ = invalidate_on_device_loss(
+            ledger,
+            project_id,
+            task_id,
+            &after_install.emulator_session_id,
+            &reason,
+            now,
+        );
+        CoordinationError::Capability {
+            code: "DEVICE_LAUNCH_FAILED",
+            message: reason,
+        }
+    })?;
+    let launch_obs = adapter.observation().clone();
+    let launch_evidence_id = format!("evidence-launch-{task_id}-{now}");
+    let mut launch_evidence = EvidenceRecord::from_observation(
+        EvidenceId::new(launch_evidence_id.clone()),
+        TaskId::new(task_id),
+        task_id,
+        EvidenceType::DeviceResult,
+        CommandOrSource::command(format!("adb shell am start -n {package_id}/{activity}")),
+        if launch.launched {
+            EvidenceResult::Passed
+        } else {
+            EvidenceResult::Failed
+        },
+        EvidenceCaptureContext::new(
+            format!("device.launch:{now}"),
+            format!("preview.launch:{preview_revision_id}"),
+            after_install.emulator_session_id.clone(),
+            after_install.request.project_revision_id.clone(),
+            "nirman-preview-device-1",
+            after_install.artifact_fingerprint.clone(),
+        ),
+    )
+    .map_err(|error| CoordinationError::Conflict {
+        code: "EVIDENCE_CAPTURE_REFUSED",
+        message: error.to_string(),
+    })?;
+    launch_evidence.environment_identity_id = Some(after_install.device_id.clone());
+    launch_evidence.captured_at = launch.launch_timestamp;
+    record_evidence(
+        ledger,
+        project_id,
+        &launch_evidence,
+        EvidenceProvenance::Observed,
+    )
+    .map_err(|error| CoordinationError::Conflict {
+        code: "EVIDENCE_RECORD_FAILED",
+        message: error.to_string(),
+    })?;
+    let _ = ledger.record_build_gate(
+        project_id,
+        task_id,
+        &BuildGateRecord {
+            gate_id: format!("gate-launch-{task_id}-{now}"),
+            stage: GateStage::Launch,
+            platform: "android".to_owned(),
+            environment_id: after_install.device_id.clone(),
+            revision: after_install.request.project_revision_id.clone(),
+            command_or_operation_ref: format!("adb shell am start -n {package_id}/{activity}"),
+            evidence_ids: vec![launch_evidence.evidence_id.clone()],
+            result: if launch.launched {
+                ValidationOutcome::Verified
+            } else {
+                ValidationOutcome::Failed
+            },
+            recorded_at: launch.launch_timestamp.max(1),
+        },
+    );
+
+    record_device_observation(
+        ledger,
+        project_id,
+        task_id,
+        &DeviceObservation::RunningObserved {
+            application_process_id: format!("pid-{}", launch.process_id),
+            runtime_observation_id: launch_obs.runtime_session_id,
+            application_state_fingerprint: launch_obs.application_state_fingerprint,
+        },
+        now,
+    )
+}
+
+/// End a lost managed emulator session, mark any preview bound to it stale, and
+/// invalidate device-bound `BuildGateRecord`s.
+pub fn invalidate_on_device_loss(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+    emulator_session_id: &str,
+    reason: &str,
+    now: u64,
+) -> Result<(), CoordinationError> {
+    end_managed_device_session(ledger, project_id, emulator_session_id, now)?;
+    if let Some(mut record) = preview_session(ledger, project_id, task_id)?
+        && record.emulator_session_id == emulator_session_id
+        && !restartable(record.pipeline_stage())
+    {
+        let mut coordinator = restore(&record)?;
+        if coordinator.invalidate(reason).is_err() {
+            let _ = coordinator.advance(PreviewStage::Recovering);
+            if coordinator.invalidate(reason).is_err() {
+                let _ = coordinator.advance(PreviewStage::Stale);
+            }
+        }
+        record.stage = stage_token(coordinator.stage()).to_owned();
+        record.authority_state = coordinator.authority_state().map(state_token);
+        record.cursor = coordinator.reconnect_cursor();
+        record.invalidated_reason = Some(reason.to_owned());
+        record.updated_at = now;
+        commit(
+            ledger,
+            &record,
+            PREVIEW_OBSERVATION_EVENT,
+            coordinator.execution_truth(),
+            now,
+        )?;
+    }
+    ledger.invalidate_build_gates(project_id, task_id, None, reason)?;
+    Ok(())
 }
 
 /// One observed device-pipeline stage the device authority reports
@@ -2085,5 +2443,422 @@ mod tests {
         let replayed = last_event(&ledger, PREVIEW_PROMOTE_EVENT);
         assert_eq!(replayed, expected);
         let _ = std::fs::remove_file(&path);
+    }
+
+    struct FakeDeviceAdapter {
+        record: nirman_android::device::AndroidDeviceAdapterRecord,
+        obs: nirman_android::device::DeviceOperationObservation,
+    }
+
+    impl FakeDeviceAdapter {
+        fn new() -> Self {
+            Self {
+                record: nirman_android::device::AndroidDeviceAdapterRecord::emulator(
+                    "fake-emulator",
+                    "1.0.0",
+                ),
+                obs: nirman_android::device::DeviceOperationObservation {
+                    adapter_id: "fake-emulator".to_owned(),
+                    adapter_version: "1.0.0".to_owned(),
+                    device_id: "emulator-1".to_owned(),
+                    device_session_id: "emulator-session-1".to_owned(),
+                    runtime_session_id: "runtime-1".to_owned(),
+                    environment_fingerprint: "api-34".to_owned(),
+                    application_state_fingerprint: "app-state-1".to_owned(),
+                    evidence_references: Vec::new(),
+                    failure_classification: String::new(),
+                    invalidation_dependencies: Vec::new(),
+                },
+            }
+        }
+    }
+
+    impl AndroidDeviceAdapter for FakeDeviceAdapter {
+        fn record(&self) -> &nirman_android::device::AndroidDeviceAdapterRecord {
+            &self.record
+        }
+        fn observation(&self) -> &nirman_android::device::DeviceOperationObservation {
+            &self.obs
+        }
+        fn enumerate(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::DeviceEnumerationResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn acquire(
+            &mut self,
+            descriptor: DeviceDescriptor,
+        ) -> Result<
+            nirman_android::device::DeviceAcquisitionResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            Ok(nirman_android::device::DeviceAcquisitionResult {
+                observation: self.obs.clone(),
+                device_id: descriptor.device_id,
+                device_session_id: "emulator-session-1".to_owned(),
+                runtime_session_id: "runtime-1".to_owned(),
+                environment_fingerprint: "api-34".to_owned(),
+                api_level: descriptor.api_level.unwrap_or(34),
+                abi_family: nirman_android::device::AbiFamily::X86_64,
+            })
+        }
+        fn prepare(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::DevicePreparationResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn boot(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::DeviceBootResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn wait_ready(
+            &mut self,
+            _timeout_ms: u64,
+        ) -> Result<
+            nirman_android::device::DeviceReadyResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            Ok(nirman_android::device::DeviceReadyResult {
+                observation: self.obs.clone(),
+                ready: true,
+                ready_timestamp: 1_012_000,
+                health_observation: "boot_completed=1".to_owned(),
+            })
+        }
+        fn install(
+            &mut self,
+            _apk_path: &str,
+        ) -> Result<
+            nirman_android::device::DeviceInstallResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            Ok(nirman_android::device::DeviceInstallResult {
+                observation: self.obs.clone(),
+                installed: true,
+                install_timestamp: 1_015_000,
+                package_id: "com.example.app".to_owned(),
+            })
+        }
+        fn uninstall(
+            &mut self,
+            _package_id: &str,
+        ) -> Result<
+            nirman_android::device::DeviceUninstallResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn launch(
+            &mut self,
+            _package_id: &str,
+            _activity: &str,
+        ) -> Result<
+            nirman_android::device::DeviceLaunchResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            Ok(nirman_android::device::DeviceLaunchResult {
+                observation: self.obs.clone(),
+                launched: true,
+                launch_timestamp: 1_016_000,
+                process_id: 4242,
+            })
+        }
+        fn force_stop(
+            &mut self,
+            _package_id: &str,
+        ) -> Result<
+            nirman_android::device::DeviceForceStopResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn reload(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::DeviceReloadResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn interact(
+            &mut self,
+            _input: nirman_android::device::InteractionInput,
+        ) -> Result<
+            nirman_android::device::DeviceInteractionResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn set_orientation(
+            &mut self,
+            _orientation: nirman_android::device::ScreenOrientation,
+        ) -> Result<
+            nirman_android::device::DeviceOrientationResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn set_network_state(
+            &mut self,
+            _state: nirman_android::device::NetworkState,
+        ) -> Result<
+            nirman_android::device::DeviceNetworkStateResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn send_to_background(
+            &mut self,
+            _package_id: &str,
+            _duration_ms: u64,
+        ) -> Result<
+            nirman_android::device::DeviceBackgroundResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn seed_clock(
+            &mut self,
+            _iso_time: &str,
+        ) -> Result<
+            nirman_android::device::DeviceClockSeedResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn advance_clock(
+            &mut self,
+            _duration_ms: u64,
+        ) -> Result<
+            nirman_android::device::DeviceClockAdvanceResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn wait_for(
+            &mut self,
+            _condition: nirman_android::device::WaitCondition,
+            _timeout_ms: u64,
+        ) -> Result<
+            nirman_android::device::DeviceWaitResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn run_instrumentation(
+            &mut self,
+            _package_id: &str,
+            _test_package_id: &str,
+        ) -> Result<
+            nirman_android::device::InstrumentationResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn capture_screenshot(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::ScreenshotResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn capture_ui_hierarchy(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::UiHierarchyResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn collect_logcat(
+            &mut self,
+            _filter: &str,
+            _since: &str,
+        ) -> Result<nirman_android::device::LogcatResult, nirman_android::device::DeviceAdapterError>
+        {
+            unreachable!()
+        }
+        fn collect_crash(
+            &mut self,
+        ) -> Result<nirman_android::device::CrashResult, nirman_android::device::DeviceAdapterError>
+        {
+            unreachable!()
+        }
+        fn collect_permission_state(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::PermissionStateResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn collect_notifications(
+            &mut self,
+            _package_id: &str,
+        ) -> Result<
+            nirman_android::device::NotificationCollectionResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn reset(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::DeviceResetResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn snapshot(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::DeviceSnapshotResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn restore(
+            &mut self,
+            _snapshot_id: &str,
+        ) -> Result<
+            nirman_android::device::DeviceRestoreResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+        fn release(
+            &mut self,
+        ) -> Result<
+            nirman_android::device::DeviceReleaseResult,
+            nirman_android::device::DeviceAdapterError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn device_adapter_drives_preview_to_observed_with_evidence_and_gates() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let mut adapter = FakeDeviceAdapter::new();
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(34),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        let observed = execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor,
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_016,
+        )
+        .expect("device pipeline");
+
+        assert_eq!(observed.stage, "RUNNING_OBSERVED");
+        assert_eq!(observed.authority_state.as_deref(), Some("OBSERVING"));
+
+        let gates = ledger
+            .list_build_gates(PROJECT, TASK, Some("project-rev-1"))
+            .expect("gates");
+        assert!(
+            gates
+                .iter()
+                .any(|g| g.stage == GateStage::Install && g.is_verified_with_evidence())
+        );
+        assert!(
+            gates
+                .iter()
+                .any(|g| g.stage == GateStage::Launch && g.is_verified_with_evidence())
+        );
+    }
+
+    #[test]
+    fn device_loss_invalidates_device_bound_preview_and_gates() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let mut adapter = FakeDeviceAdapter::new();
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(34),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor.clone(),
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_016,
+        )
+        .expect("device pipeline");
+
+        invalidate_on_device_loss(
+            &ledger,
+            PROJECT,
+            TASK,
+            &session.emulator_session_id,
+            "emulator process terminated",
+            1_020,
+        )
+        .expect("invalidate");
+
+        let preview = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(preview.stage, "INVALIDATED");
+        assert_eq!(
+            preview.invalidated_reason.as_deref(),
+            Some("emulator process terminated")
+        );
+        let gates = ledger
+            .list_build_gates(PROJECT, TASK, Some("project-rev-1"))
+            .expect("gates");
+        assert!(gates.is_empty());
+
+        let err = execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor,
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_025,
+        )
+        .expect_err("lost session must block device pipeline");
+        assert!(matches!(
+            err,
+            CoordinationError::Capability {
+                code: "DEVICE_SESSION_LOST",
+                ..
+            }
+        ));
     }
 }

@@ -142,8 +142,8 @@ public sealed class WorkspaceProjectionTests
                 candidate.CommandKinds.Contains(kind, StringComparer.Ordinal)));
         }
 
-        Assert.Equal(30, IpcContract.CommandKinds.Count);
-        Assert.Equal(30, CommandSurfaceCatalog.Surfaces.Sum(surface => surface.CommandKinds.Count));
+        Assert.Equal(35, IpcContract.CommandKinds.Count);
+        Assert.Equal(35, CommandSurfaceCatalog.Surfaces.Sum(surface => surface.CommandKinds.Count));
         Assert.Null(CommandSurfaceCatalog.ForCommand("adb.install"));
     }
 

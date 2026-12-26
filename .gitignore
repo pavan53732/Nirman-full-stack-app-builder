@@ -38,6 +38,8 @@ __pycache__/
 .lyzo/
 .freebuff/
 .kombai/
+.spannercg/
+spannercg.json
 scratch/
 
 # Credential stores and other secret material that a local agent host may write inside the

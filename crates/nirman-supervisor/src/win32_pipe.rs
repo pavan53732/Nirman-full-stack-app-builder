@@ -39,8 +39,10 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::path::PathBuf;
+use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::path::{Path, PathBuf};
 
+use nirman_policy::SandboxProfile;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
 // --- Win32 constants -------------------------------------------------------
@@ -114,6 +116,68 @@ unsafe extern "system" {
     ) -> Bool;
     fn GetNamedPipeClientProcessId(pipe: Handle, client_process_id: *mut u32) -> Bool;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn CreateJobObjectW(security: *mut SecurityAttributes, name: *const u16) -> Handle;
+    fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, length: u32) -> Bool;
+    fn QueryInformationJobObject(
+        job: Handle,
+        class: i32,
+        info: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> Bool;
+    fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+    fn TerminateJobObject(job: Handle, exit_code: u32) -> Bool;
+    fn CreatePipe(
+        read_pipe: *mut Handle,
+        write_pipe: *mut Handle,
+        security: *mut SecurityAttributes,
+        size: u32,
+    ) -> Bool;
+    fn CreatePseudoConsole(
+        size: Coord,
+        input: Handle,
+        output: Handle,
+        flags: u32,
+        hpc: *mut Handle,
+    ) -> i32;
+    fn ResizePseudoConsole(hpc: Handle, size: Coord) -> i32;
+    fn ClosePseudoConsole(hpc: Handle);
+    fn InitializeProcThreadAttributeList(
+        list: *mut c_void,
+        attribute_count: u32,
+        flags: u32,
+        size: *mut usize,
+    ) -> Bool;
+    fn UpdateProcThreadAttribute(
+        list: *mut c_void,
+        flags: u32,
+        attribute: usize,
+        value: *const c_void,
+        size: usize,
+        previous_value: *mut c_void,
+        return_size: *mut usize,
+    ) -> Bool;
+    fn DeleteProcThreadAttributeList(list: *mut c_void);
+    fn CreateProcessW(
+        application_name: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut SecurityAttributes,
+        thread_attributes: *mut SecurityAttributes,
+        inherit_handles: Bool,
+        creation_flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup_info: *const StartupInfoExW,
+        process_information: *mut ProcessInformation,
+    ) -> Bool;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn WriteFile(
+        file: Handle,
+        buffer: *const u8,
+        bytes_to_write: u32,
+        bytes_written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> Bool;
 }
 
 #[link(name = "advapi32")]
@@ -859,4 +923,629 @@ mod tests {
             "without a container the user ACE alone: {dacl}"
         );
     }
+
+    #[test]
+    fn sandbox_job_enforces_profile_limits_on_windows() {
+        let job = SandboxJob::create(SandboxProfile::RestrictedProcess).expect("job");
+        let limits = job.query_limits().expect("query");
+        assert!(limits.kill_on_job_close);
+        assert_eq!(limits.active_process_limit, Some(16));
+        assert_eq!(limits.process_memory_limit, Some(2 * 1024 * 1024 * 1024));
+
+        let strict = SandboxJob::create(SandboxProfile::HighRiskRestrictedProcess).expect("strict");
+        let strict_limits = strict.query_limits().expect("query strict");
+        assert!(strict_limits.kill_on_job_close);
+        assert_eq!(strict_limits.active_process_limit, Some(4));
+        assert!(strict_limits.process_memory_limit == Some(512 * 1024 * 1024));
+    }
+
+    #[test]
+    fn conpty_spawns_resizes_and_captures_output() {
+        let (pty, mut output) = ConPtySession::spawn(
+            "cmd.exe",
+            &["/Q", "/K"],
+            100,
+            30,
+            None,
+            SandboxProfile::RestrictedProcess,
+        )
+        .expect("conpty spawn");
+        pty.resize(120, 40).expect("resize");
+        pty.write_input(b"echo NIRMAN_CONPTY_OK\r\n")
+            .expect("write");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = output.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+        });
+
+        let mut collected = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(chunk) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                collected.push_str(&chunk);
+                if collected.contains("NIRMAN_CONPTY_OK") {
+                    break;
+                }
+            }
+        }
+        pty.close_and_wait();
+        assert!(collected.contains("NIRMAN_CONPTY_OK"), "got: {collected:?}");
+    }
+}
+
+// --- Windows Job Object & ConPTY (TA §57.7, BS §26.5) ---------------------
+
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_SET_QUOTA: u32 = 0x0100;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+const JOB_OBJECT_LIMIT_PROCESS_TIME: u32 = 0x0000_0002;
+const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Coord {
+    x: i16,
+    y: i16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_count_chars: u32,
+    y_count_chars: u32,
+    fill_attribute: u32,
+    flags: u32,
+    show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    std_input: Handle,
+    std_output: Handle,
+    std_error: Handle,
+}
+
+#[repr(C)]
+struct StartupInfoExW {
+    startup_info: StartupInfoW,
+    attribute_list: *mut c_void,
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    process: Handle,
+    thread: Handle,
+    process_id: u32,
+    thread_id: u32,
+}
+
+/// Kernel-enforced limits read back from a [`SandboxJob`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobLimits {
+    /// Whether closing the last handle terminates all processes in the job.
+    pub kill_on_job_close: bool,
+    /// Maximum concurrent processes in the job, if capped.
+    pub active_process_limit: Option<u32>,
+    /// Per-process memory cap in bytes, if capped.
+    pub process_memory_limit: Option<usize>,
+    /// Job-wide memory cap in bytes, if capped.
+    pub job_memory_limit: Option<usize>,
+}
+
+/// An OS-enforced Windows Job Object for sandboxed tool and terminal processes.
+pub struct SandboxJob {
+    handle: Handle,
+}
+
+unsafe impl Send for SandboxJob {}
+unsafe impl Sync for SandboxJob {}
+
+impl SandboxJob {
+    /// Create a Windows Job Object configured for `profile`.
+    pub fn create(profile: SandboxProfile) -> io::Result<Self> {
+        let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self { handle };
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        match profile {
+            SandboxProfile::TrustedLocal => {}
+            SandboxProfile::RestrictedProcess => {
+                info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                    | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                    | JOB_OBJECT_LIMIT_JOB_MEMORY
+                    | JOB_OBJECT_LIMIT_PROCESS_TIME;
+                info.basic_limit_information.active_process_limit = 16;
+                info.basic_limit_information.per_process_user_time_limit = 300 * 10_000_000;
+                info.process_memory_limit = 2 * 1024 * 1024 * 1024;
+                info.job_memory_limit = 4 * 1024 * 1024 * 1024;
+            }
+            SandboxProfile::HighRiskRestrictedProcess
+            | SandboxProfile::DisposableIsolated
+            | SandboxProfile::ReviewOnly => {
+                info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                    | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                    | JOB_OBJECT_LIMIT_JOB_MEMORY
+                    | JOB_OBJECT_LIMIT_PROCESS_TIME;
+                info.basic_limit_information.active_process_limit = 4;
+                info.basic_limit_information.per_process_user_time_limit = 60 * 10_000_000;
+                info.process_memory_limit = 512 * 1024 * 1024;
+                info.job_memory_limit = 1024 * 1024 * 1024;
+            }
+        }
+
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    /// Assign an existing process id to this Job Object.
+    pub fn assign_pid(&self, pid: u32) -> io::Result<()> {
+        let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        if proc_handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let assigned = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+        let err = if assigned == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+        if let Some(error) = err {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Query the active limits back from the Windows kernel.
+    pub fn query_limits(&self) -> io::Result<JobLimits> {
+        let mut info = JobObjectExtendedLimitInformation::default();
+        let mut returned = 0u32;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw mut info).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                &raw mut returned,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let flags = info.basic_limit_information.limit_flags;
+        Ok(JobLimits {
+            kill_on_job_close: (flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0,
+            active_process_limit: ((flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) != 0)
+                .then_some(info.basic_limit_information.active_process_limit),
+            process_memory_limit: ((flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) != 0)
+                .then_some(info.process_memory_limit),
+            job_memory_limit: ((flags & JOB_OBJECT_LIMIT_JOB_MEMORY) != 0)
+                .then_some(info.job_memory_limit),
+        })
+    }
+
+    /// Terminate every process in the job.
+    pub fn terminate(&self, exit_code: u32) -> io::Result<()> {
+        let ok = unsafe { TerminateJobObject(self.handle, exit_code) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SandboxJob {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// A Windows ConPTY pseudo-console session bound to a [`SandboxJob`].
+pub struct ConPtySession {
+    hpc: std::sync::atomic::AtomicPtr<c_void>,
+    input_write: std::sync::atomic::AtomicPtr<c_void>,
+    process_handle: std::sync::atomic::AtomicPtr<c_void>,
+    process_id: u32,
+    job: SandboxJob,
+}
+
+unsafe impl Send for ConPtySession {}
+unsafe impl Sync for ConPtySession {}
+
+impl ConPtySession {
+    /// Spawn `program` with `args` inside a Windows ConPTY and attach it to a
+    /// [`SandboxJob`] for `profile`. Returns the session and the readable
+    /// output pipe `File`.
+    pub fn spawn(
+        program: &str,
+        args: &[&str],
+        columns: u32,
+        rows: u32,
+        cwd: Option<&Path>,
+        profile: SandboxProfile,
+    ) -> io::Result<(Self, std::fs::File)> {
+        let mut in_read: Handle = std::ptr::null_mut();
+        let mut in_write: Handle = std::ptr::null_mut();
+        let mut out_read: Handle = std::ptr::null_mut();
+        let mut out_write: Handle = std::ptr::null_mut();
+
+        if unsafe { CreatePipe(&raw mut in_read, &raw mut in_write, std::ptr::null_mut(), 0) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe {
+            CreatePipe(
+                &raw mut out_read,
+                &raw mut out_write,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            let err = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(in_read);
+                CloseHandle(in_write);
+            }
+            return Err(err);
+        }
+
+        let size = Coord {
+            x: columns.clamp(20, 400) as i16,
+            y: rows.clamp(5, 200) as i16,
+        };
+        let mut hpc: Handle = std::ptr::null_mut();
+        let hr = unsafe { CreatePseudoConsole(size, in_read, out_write, 0, &raw mut hpc) };
+        unsafe {
+            CloseHandle(in_read);
+            CloseHandle(out_write);
+        }
+        if hr != 0 {
+            unsafe {
+                CloseHandle(in_write);
+                CloseHandle(out_read);
+            }
+            return Err(io::Error::from_raw_os_error(hr));
+        }
+
+        let mut attr_size: usize = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut attr_size);
+        }
+        let mut attr_buf = vec![0u8; attr_size.max(64)];
+        let attr_ptr = attr_buf.as_mut_ptr().cast::<c_void>();
+        if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &raw mut attr_size) } == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                ClosePseudoConsole(hpc);
+                CloseHandle(in_write);
+                CloseHandle(out_read);
+            }
+            return Err(err);
+        }
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                hpc,
+                std::mem::size_of::<Handle>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            let err = io::Error::last_os_error();
+            unsafe {
+                DeleteProcThreadAttributeList(attr_ptr);
+                ClosePseudoConsole(hpc);
+                CloseHandle(in_write);
+                CloseHandle(out_read);
+            }
+            return Err(err);
+        }
+
+        let mut cmd_line = build_command_line(program, args);
+        let cwd_wide: Option<Vec<u16>> = cwd.map(|p| {
+            p.as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+        let si = StartupInfoExW {
+            startup_info: StartupInfoW {
+                cb: std::mem::size_of::<StartupInfoExW>() as u32,
+                reserved: std::ptr::null_mut(),
+                desktop: std::ptr::null_mut(),
+                title: std::ptr::null_mut(),
+                x: 0,
+                y: 0,
+                x_size: 0,
+                y_size: 0,
+                x_count_chars: 0,
+                y_count_chars: 0,
+                fill_attribute: 0,
+                flags: 0x0000_0100,
+                show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: std::ptr::null_mut(),
+                std_input: std::ptr::null_mut(),
+                std_output: std::ptr::null_mut(),
+                std_error: std::ptr::null_mut(),
+            },
+            attribute_list: attr_ptr,
+        };
+        let mut pi = ProcessInformation {
+            process: std::ptr::null_mut(),
+            thread: std::ptr::null_mut(),
+            process_id: 0,
+            thread_id: 0,
+        };
+        let created = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                cmd_line.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT,
+                std::ptr::null(),
+                cwd_wide.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                &raw const si,
+                &raw mut pi,
+            )
+        };
+        unsafe {
+            DeleteProcThreadAttributeList(attr_ptr);
+        }
+        if created == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                ClosePseudoConsole(hpc);
+                CloseHandle(in_write);
+                CloseHandle(out_read);
+            }
+            return Err(err);
+        }
+        unsafe {
+            CloseHandle(pi.thread);
+        }
+
+        let job = SandboxJob::create(profile)?;
+        if let Err(err) = job.assign_pid(pi.process_id) {
+            unsafe {
+                ClosePseudoConsole(hpc);
+                CloseHandle(in_write);
+                CloseHandle(out_read);
+                CloseHandle(pi.process);
+            }
+            return Err(err);
+        }
+
+        let output_file = unsafe { std::fs::File::from_raw_handle(out_read as RawHandle) };
+        Ok((
+            Self {
+                hpc: std::sync::atomic::AtomicPtr::new(hpc),
+                input_write: std::sync::atomic::AtomicPtr::new(in_write),
+                process_handle: std::sync::atomic::AtomicPtr::new(pi.process),
+                process_id: pi.process_id,
+                job,
+            },
+            output_file,
+        ))
+    }
+
+    /// The OS process id of the child inside the ConPTY.
+    #[must_use]
+    pub fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    /// Write raw bytes into the ConPTY input pipe.
+    pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
+        let handle = self.input_write.load(std::sync::atomic::Ordering::Acquire);
+        if handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ConPTY input pipe is closed",
+            ));
+        }
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &raw mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Resize the ConPTY console surface.
+    pub fn resize(&self, columns: u32, rows: u32) -> io::Result<()> {
+        let hpc = self.hpc.load(std::sync::atomic::Ordering::Acquire);
+        if hpc.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ConPTY is closed",
+            ));
+        }
+        let size = Coord {
+            x: columns.clamp(20, 400) as i16,
+            y: rows.clamp(5, 200) as i16,
+        };
+        let hr = unsafe { ResizePseudoConsole(hpc, size) };
+        if hr != 0 {
+            return Err(io::Error::from_raw_os_error(hr));
+        }
+        Ok(())
+    }
+
+    /// Terminate the sandboxed job, close the ConPTY, and wait for the child.
+    pub fn close_and_wait(&self) {
+        let _ = self.job.terminate(1);
+        let hpc = self
+            .hpc
+            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !hpc.is_null() {
+            unsafe {
+                ClosePseudoConsole(hpc);
+            }
+        }
+        let proc_handle = self
+            .process_handle
+            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !proc_handle.is_null() {
+            unsafe {
+                WaitForSingleObject(proc_handle, 5_000);
+                CloseHandle(proc_handle);
+            }
+        }
+        let input_handle = self
+            .input_write
+            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !input_handle.is_null() {
+            unsafe {
+                CloseHandle(input_handle);
+            }
+        }
+    }
+}
+
+impl Drop for ConPtySession {
+    fn drop(&mut self) {
+        let hpc = self
+            .hpc
+            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !hpc.is_null() {
+            unsafe {
+                ClosePseudoConsole(hpc);
+            }
+        }
+        let input_handle = self
+            .input_write
+            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !input_handle.is_null() {
+            unsafe {
+                CloseHandle(input_handle);
+            }
+        }
+        let proc_handle = self
+            .process_handle
+            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !proc_handle.is_null() {
+            unsafe {
+                CloseHandle(proc_handle);
+            }
+        }
+    }
+}
+
+fn build_command_line(program: &str, args: &[&str]) -> Vec<u16> {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_win_arg(program));
+    for arg in args {
+        parts.push(quote_win_arg(arg));
+    }
+    parts
+        .join(" ")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::from('"');
+    for ch in arg.chars() {
+        if ch == '"' {
+            out.push_str("\\\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
 }

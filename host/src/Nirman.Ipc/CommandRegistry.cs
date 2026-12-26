@@ -67,7 +67,7 @@ public sealed record CommandSpec(
     IReadOnlyList<string> SensitiveFields);
 
 /// <summary>
-/// The complete registry of thirty canonical command kinds (build spec §76.1),
+/// The complete registry of thirty-five canonical command kinds (build spec §76.1),
 /// mirroring <c>COMMAND_REGISTRY</c> and <c>command_registry()</c> in
 /// <c>crates/nirman-ipc/src/lib.rs</c>. A command outside this list is
 /// rejected before a domain transaction begins.
@@ -88,7 +88,7 @@ public static class CommandRegistry
             ["SubmitInstruction"] = "task.submit_instruction",
         };
 
-    /// <summary>The thirty canonical command specs, in registry order.</summary>
+    /// <summary>The thirty-five canonical command specs, in registry order.</summary>
     public static IReadOnlyList<CommandSpec> All { get; } =
     [
         new("project.open", "UICommandEnvelope", "UIResponseEnvelope", "Workspace and policy authority", "CAP.ANDROID.FRONTEND_CONTROL_PLANE", "PROJECT",
@@ -240,6 +240,31 @@ public static class CommandRegistry
             TransactionDomain.Local, "REQUIRES_IDEMPOTENCY_KEY", "COMMAND_DEADLINE", "NON_CANCELLABLE",
             ["event.worker_step"], "Single-worker stage and evidence projection",
             [UiErrorCode.SchemaMismatch, UiErrorCode.ProjectScopeRejected, UiErrorCode.UnknownCommand, UiErrorCode.PermissionDenied, UiErrorCode.StaleProjection, UiErrorCode.IdempotencyConflict, UiErrorCode.InvalidPayload, UiErrorCode.Timeout, UiErrorCode.Internal],
+            []),
+        new("terminal.open", "UICommandEnvelope", "UIResponseEnvelope", "Terminal supervisor authority", "CAP.WORKSPACE.EXECUTE", "PROJECT",
+            TransactionDomain.Local, "REQUIRES_IDEMPOTENCY_KEY", "COMMAND_DEADLINE", "CANCELLABLE",
+            ["terminal.opened"], "Terminal session projection",
+            [UiErrorCode.SchemaMismatch, UiErrorCode.ProjectScopeRejected, UiErrorCode.UnknownCommand, UiErrorCode.PermissionDenied, UiErrorCode.InvalidPayload, UiErrorCode.Unavailable, UiErrorCode.Internal],
+            []),
+        new("terminal.input", "UICommandEnvelope", "UIResponseEnvelope", "Terminal supervisor authority", "CAP.WORKSPACE.EXECUTE", "PROJECT",
+            TransactionDomain.Local, "REQUIRES_IDEMPOTENCY_KEY", "COMMAND_DEADLINE", "CANCELLABLE",
+            ["terminal.input"], "Terminal input acknowledgement projection",
+            [UiErrorCode.SchemaMismatch, UiErrorCode.ProjectScopeRejected, UiErrorCode.PermissionDenied, UiErrorCode.InvalidPayload, UiErrorCode.Unavailable, UiErrorCode.Internal],
+            []),
+        new("terminal.output", "UICommandEnvelope", "UIResponseEnvelope", "Terminal supervisor authority", "CAP.WORKSPACE.EXECUTE", "PROJECT",
+            TransactionDomain.Local, "REQUIRES_IDEMPOTENCY_KEY", "COMMAND_DEADLINE", "CANCELLABLE",
+            ["terminal.output"], "Sequenced terminal output projection",
+            [UiErrorCode.SchemaMismatch, UiErrorCode.ProjectScopeRejected, UiErrorCode.PermissionDenied, UiErrorCode.InvalidPayload, UiErrorCode.Unavailable, UiErrorCode.Internal],
+            []),
+        new("terminal.resize", "UICommandEnvelope", "UIResponseEnvelope", "Terminal supervisor authority", "CAP.WORKSPACE.EXECUTE", "PROJECT",
+            TransactionDomain.Local, "REQUIRES_IDEMPOTENCY_KEY", "COMMAND_DEADLINE", "CANCELLABLE",
+            ["terminal.resized"], "Terminal geometry projection",
+            [UiErrorCode.SchemaMismatch, UiErrorCode.ProjectScopeRejected, UiErrorCode.PermissionDenied, UiErrorCode.InvalidPayload, UiErrorCode.Unavailable, UiErrorCode.Internal],
+            []),
+        new("terminal.close", "UICommandEnvelope", "UIResponseEnvelope", "Terminal supervisor authority", "CAP.WORKSPACE.EXECUTE", "PROJECT",
+            TransactionDomain.Local, "REQUIRES_IDEMPOTENCY_KEY", "COMMAND_DEADLINE", "CANCELLABLE",
+            ["terminal.closed"], "Terminal closed session projection",
+            [UiErrorCode.SchemaMismatch, UiErrorCode.ProjectScopeRejected, UiErrorCode.PermissionDenied, UiErrorCode.InvalidPayload, UiErrorCode.Unavailable, UiErrorCode.Internal],
             []),
     ];
 

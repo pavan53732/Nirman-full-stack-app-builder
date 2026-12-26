@@ -262,7 +262,7 @@ pub(crate) fn now_epoch_seconds() -> u64 {
 }
 
 /// The current UTC time in whole milliseconds since the Unix epoch.
-pub(crate) fn now_epoch_millis() -> u64 {
+pub fn now_epoch_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)

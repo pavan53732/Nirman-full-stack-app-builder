@@ -50,9 +50,26 @@ impl ValidationOutcome {
         }
     }
 
+    /// Parse one canonical outcome token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "VERIFIED" => Some(Self::Verified),
+            "UNVERIFIED" => Some(Self::Unverified),
+            "UNAVAILABLE" => Some(Self::Unavailable),
+            "USER_REQUIRED" => Some(Self::UserRequired),
+            "FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
     /// Whether this outcome can support a completion claim at all.
     pub const fn is_verifying(self) -> bool {
         matches!(self, Self::Verified)
+    }
+
+    /// Alias of [`Self::is_verifying`] used by the build-gate vocabulary.
+    pub const fn is_verified(self) -> bool {
+        self.is_verifying()
     }
 }
 
@@ -85,6 +102,9 @@ pub struct ValidationResult {
     pub environment_identity_id: Option<String>,
     /// The evidence records this result consumed.
     pub evidence_ids: Vec<EvidenceId>,
+    /// The `BuildGateRecord` identities this result consumed, when it evaluated
+    /// one or more gates of the TA §84.1 matrix.
+    pub gate_ids: Vec<String>,
     /// The tests the change affected (TA §87.1 `testsAffected`).
     pub tests_affected: BTreeSet<String>,
     /// The tests that actually ran (TA §87.1 `testsRun`).
@@ -115,6 +135,7 @@ impl ValidationResult {
             validation_policy_version: String::new(),
             environment_identity_id: None,
             evidence_ids,
+            gate_ids: Vec::new(),
             tests_affected: BTreeSet::new(),
             tests_run: BTreeSet::new(),
             outcome,

@@ -116,6 +116,12 @@ internal sealed class EventProjectionComposer
             case DurableEventTypes.ValidationCompleted:
                 ReadValidationResult(record);
                 break;
+            case DurableEventTypes.CertificationDecided:
+                ReadCertificationDecision(record);
+                break;
+            case DurableEventTypes.CompletionDecided:
+                ReadCompletionDecision(record);
+                break;
             default:
                 break;
         }
@@ -315,6 +321,67 @@ internal sealed class EventProjectionComposer
                 "A validation result is committed without an evidence dependency, so the chain cannot link it "
                 + "to the evidence record it validates.");
         }
+    }
+
+    private void ReadCertificationDecision(SupervisorEventRecord record)
+    {
+        var certificationId = ReadString(record.Payload, "certificationId")
+            ?? FormattableString.Invariant($"certification.decided:{record.Sequence}");
+        var outcome = ReadString(record.Payload, "outcome") ?? "NOT_CERTIFIED";
+        var gateCount = ReadUnsigned(record.Payload, "gateCount") ?? 0;
+        var dependencies = ReadStringList(record.Payload, "dependencies");
+        if (dependencies.Count == 0
+            && ReadString(record.Payload, "validationResultId") is { Length: > 0 } validationResultId)
+        {
+            dependencies.Add(validationResultId);
+        }
+
+        var freshness = ReadString(record.Payload, "freshness");
+        var effectiveFreshness = string.Equals(outcome, "CERTIFIED", StringComparison.Ordinal)
+            ? (freshness is { Length: > 0 } f ? f : "FRESH")
+            : (freshness is "INVALIDATED" or "STALE" ? freshness : "UNRESOLVED");
+        var blockingReasons = ReadStringList(record.Payload, "blockingReasons");
+        var invalidationReason = blockingReasons.Count > 0 ? string.Join("; ", blockingReasons) : null;
+
+        _evidence[EvidenceChainStage.CertificationDecision] = new EvidenceStepFacts(
+            EvidenceChainStage.CertificationDecision,
+            certificationId,
+            $"{outcome} ({gateCount} gates)",
+            effectiveFreshness,
+            dependencies,
+            invalidationReason,
+            record.Sequence,
+            null);
+    }
+
+    private void ReadCompletionDecision(SupervisorEventRecord record)
+    {
+        var completionId = ReadString(record.Payload, "completionId")
+            ?? FormattableString.Invariant($"completion.decided:{record.Sequence}");
+        var state = ReadString(record.Payload, "state") ?? "NOT_COMPLETE";
+        var dependencies = ReadStringList(record.Payload, "dependencies");
+        if (dependencies.Count == 0
+            && _evidence.TryGetValue(EvidenceChainStage.CertificationDecision, out var cert))
+        {
+            dependencies.Add(cert.Id);
+        }
+
+        var evidenceIds = ReadStringList(record.Payload, "evidenceIds");
+        var blockingReasons = ReadStringList(record.Payload, "blockingReasons");
+        var invalidationReason = blockingReasons.Count > 0 ? string.Join("; ", blockingReasons) : null;
+        var effectiveFreshness = string.Equals(state, "COMPLETED", StringComparison.Ordinal) && evidenceIds.Count > 0
+            ? "FRESH"
+            : "UNRESOLVED";
+
+        _evidence[EvidenceChainStage.CompletionDecision] = new EvidenceStepFacts(
+            EvidenceChainStage.CompletionDecision,
+            completionId,
+            $"{state} ({evidenceIds.Count} evidence)",
+            effectiveFreshness,
+            dependencies,
+            invalidationReason,
+            record.Sequence,
+            null);
     }
 
     private JsonElement? Compose(EventProjectionKind kind) => kind switch

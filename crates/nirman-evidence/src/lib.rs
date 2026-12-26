@@ -14,12 +14,20 @@
 //! cached-result reuse, and regression sharding inputs (TA §23.5), and
 //! observational-only [`RuntimeTelemetry`] (TA §23.4).
 
+pub mod certification;
 pub mod dependency;
+pub mod gate;
 pub mod graph;
 pub mod record;
 pub mod selection;
 pub mod telemetry;
 pub mod validation;
+
+pub use certification::{
+    BUILD_GATE_STAGES, CertificationDecision, CertificationOutcome, CompletionDecision,
+    CompletionEvaluationRefusal,
+};
+pub use gate::{BuildGateRecord, GateDefect, GateStage};
 
 pub use dependency::{
     DependencyType, EvidenceDependency, EvidenceDependencyId, InvalidationCause, InvalidationReason,

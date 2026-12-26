@@ -8,9 +8,18 @@
 //! Nothing here grants authority: the broker is the executor the control plane
 //! owns, and a model or worker can only propose the call.
 
-use nirman_control_plane::{Ledger, LedgerError};
+use nirman_control_plane::{Ledger, LedgerError, TaskRecord};
+use nirman_domain::completion::CompletionState;
+use nirman_domain::ids::{EvidenceId, TaskId};
+use nirman_domain::validation::ValidationPlan;
+use nirman_evidence::{
+    CertificationDecision, CommandOrSource, CompletionDecision, EvidenceCaptureContext,
+    EvidenceFreshness, EvidenceGraph, EvidenceProvenance, EvidenceRecord, EvidenceResult,
+    EvidenceType, ValidationOutcome, ValidationResult,
+};
 use nirman_ipc::UICommandEnvelope;
 use nirman_policy::{PolicyEngine, PolicyOutcome, PolicyRequest};
+use nirman_supervisor::evidence_projection::{evidence_graph, record_evidence};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -392,6 +401,12 @@ impl<'a> ToolBroker<'a> {
             fs::create_dir_all(parent)?;
         }
         write_atomic(&path, content.as_bytes())?;
+        let _ = self.ledger.invalidate_build_gates(
+            &project,
+            task_id,
+            None,
+            "source workspace file written",
+        );
         let sequence = self.ledger.record_event(
             &project,
             "tool.file.written",
@@ -440,6 +455,12 @@ impl<'a> ToolBroker<'a> {
         let project = self.project_of(task_id)?;
         let checkpoint = self.ledger.create_checkpoint(task_id, label)?;
         write_atomic(&path, patched.as_bytes())?;
+        let _ = self.ledger.invalidate_build_gates(
+            &project,
+            task_id,
+            None,
+            "source workspace file patched",
+        );
         let sequence = self.ledger.record_event(
             &project,
             "tool.file.patched",
@@ -490,6 +511,14 @@ impl<'a> ToolBroker<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        #[cfg(windows)]
+        let _sandbox_job = {
+            let job = nirman_supervisor::win32_pipe::SandboxJob::create(
+                nirman_policy::SandboxProfile::RestrictedProcess,
+            )?;
+            let _ = job.assign_pid(child.id());
+            job
+        };
         let stdout = child.stdout.take().map(read_stream_in_thread);
         let stderr = child.stderr.take().map(read_stream_in_thread);
         let mut timed_out = false;
@@ -678,6 +707,12 @@ impl<'a> ToolBroker<'a> {
                 "removed": removed,
             }),
         )?;
+        let _ = self.ledger.invalidate_build_gates(
+            &project,
+            task_id,
+            None,
+            "workspace rolled back to checkpoint",
+        );
         Ok(json!({
             "checkpointId": checkpoint_id,
             "safetyCheckpointId": safety.checkpoint_id,
@@ -881,6 +916,59 @@ pub fn execute(
                 }
             }
             let cwd = payload.get("cwd").and_then(Value::as_str).map(Path::new);
+            let task = ledger
+                .task(task_id)?
+                .ok_or_else(|| invalid("TASK_NOT_FOUND", "the named task does not exist"))?;
+            // A declared ValidationPlan either arrives inline (persisted here)
+            // or is referenced by id; an unknown or mismatched plan is refused
+            // before the command runs (schema §2.49, TA §58.9).
+            let inline_plan_id = payload
+                .get("validationPlan")
+                .filter(|plan| !plan.is_null())
+                .map(|declared| {
+                    let plan: ValidationPlan = serde_json::from_value(declared.clone())
+                        .map_err(|error| invalid("INVALID_VALIDATION_PLAN", error.to_string()))?;
+                    if plan.task_id != task.task_id {
+                        return Err(invalid(
+                            "VALIDATION_PLAN_TASK_MISMATCH",
+                            "validationPlan.task_id does not match the task",
+                        ));
+                    }
+                    ledger
+                        .record_validation_plan(&task.project_id, &plan)
+                        .map_err(|error| invalid("INVALID_VALIDATION_PLAN", error.to_string()))?;
+                    Ok(plan.plan_id.clone())
+                })
+                .transpose()?;
+            let declared_plan_id = payload
+                .get("validationPlanId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(inline_plan_id);
+            let declared_check_id = payload
+                .get("checkId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let declared_plan = match declared_plan_id.as_deref() {
+                Some(plan_id) => {
+                    let plan = ledger
+                        .validation_plan(&task.project_id, plan_id)?
+                        .ok_or_else(|| {
+                            invalid(
+                                "VALIDATION_PLAN_NOT_FOUND",
+                                "the named validation plan does not exist",
+                            )
+                        })?;
+                    if plan.task_id != task.task_id {
+                        return Err(invalid(
+                            "VALIDATION_PLAN_TASK_MISMATCH",
+                            "the validation plan belongs to another task",
+                        ));
+                    }
+                    Some(plan)
+                }
+                None => None,
+            };
             let broker = ToolBroker::new(ledger, workspace, default_snapshot_root())?;
             let command = broker.command(task_id, program, &args, cwd)?;
             let exit_code = command.get("exitCode").and_then(Value::as_i64);
@@ -888,33 +976,43 @@ pub fn execute(
                 .get("timedOut")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let classification = if exit_code == Some(0) && !timed_out {
-                "PASSED"
-            } else {
-                "FAILED"
-            };
-            let project = ledger
-                .task(task_id)?
-                .map(|task| task.project_id)
-                .ok_or_else(|| invalid("TASK_NOT_FOUND", "the named task does not exist"))?;
-            let sequence = ledger.record_event(
-                &project,
-                "validation.completed",
-                Some(task_id),
-                json!({
-                    "classification": classification,
-                    "program": program,
-                    "argumentCount": args.len(),
-                    "exitCode": exit_code,
-                    "timedOut": timed_out,
-                }),
+            let verdict = judge_validation_verdict(
+                declared_plan.as_ref(),
+                declared_check_id.as_deref(),
+                &task,
+                exit_code,
+                timed_out,
+            );
+            let chain = record_validation_chain(
+                ledger,
+                &task,
+                envelope,
+                program,
+                &args,
+                &command,
+                exit_code,
+                timed_out,
+                &verdict,
+                declared_plan_id.as_deref(),
+                declared_check_id.as_deref(),
             )?;
             Ok(json!({
-                "classification": classification,
+                "classification": verdict.classification,
+                "validationOutcome": verdict.outcome.as_str(),
+                "validationReason": verdict.reason,
+                "validationPlanId": declared_plan_id,
+                "checkId": declared_check_id,
                 "exitCode": exit_code,
                 "timedOut": timed_out,
                 "command": command,
-                "eventSequence": sequence,
+                "eventSequence": chain.validation_sequence,
+                "evidenceId": chain.evidence_id,
+                "evidenceSequence": chain.evidence_sequence,
+                "certificationId": chain.certification_id,
+                "certificationSequence": chain.certification_sequence,
+                "certificationOutcome": chain.certification_outcome,
+                "completionSequence": chain.completion_sequence,
+                "completionState": chain.completion_state,
             }))
         }
         other => Err(invalid(
@@ -922,6 +1020,313 @@ pub fn execute(
             format!("the tool for '{other}' is not implemented in this build"),
         )),
     }
+}
+
+/// The validation policy identity this build records validation runs against;
+/// changing how a validation outcome is derived changes this version.
+const VALIDATION_POLICY_VERSION: &str = "nirman-validation-policy-1";
+
+/// The durable ids and outcome tokens the evidence chain produced for one
+/// `validation.run` execution.
+struct ValidationChain {
+    evidence_id: String,
+    evidence_sequence: u64,
+    validation_sequence: u64,
+    certification_id: String,
+    certification_sequence: u64,
+    certification_outcome: &'static str,
+    completion_sequence: Option<u64>,
+    completion_state: Option<&'static str>,
+}
+
+fn freshness_token(freshness: Option<EvidenceFreshness>) -> Option<&'static str> {
+    freshness.map(|freshness| match freshness {
+        EvidenceFreshness::Current => "FRESH",
+        EvidenceFreshness::Stale => "STALE",
+        EvidenceFreshness::Invalidated => "INVALIDATED",
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The verdict one `validation.run` execution earns against a declared
+/// `ValidationPlan` (schema §2.49, TA §58.9).
+struct ValidationVerdict {
+    classification: &'static str,
+    outcome: ValidationOutcome,
+    reason: &'static str,
+}
+
+/// Decide whether a run may be reported `VERIFIED`.
+///
+/// A run is verified only when a declared plan for the task's current revision
+/// names the check, does not list it unresolved, and binds it to an `ADMITTED`
+/// skill-resolution outcome. Every other case stays unverified and states why;
+/// an exit code of zero alone never earns `VERIFIED`.
+fn judge_validation_verdict(
+    plan: Option<&ValidationPlan>,
+    declared_check_id: Option<&str>,
+    task: &TaskRecord,
+    exit_code: Option<i64>,
+    timed_out: bool,
+) -> ValidationVerdict {
+    let succeeded = exit_code == Some(0) && !timed_out;
+    let unverified = |reason: &'static str| ValidationVerdict {
+        classification: if succeeded { "UNVERIFIED" } else { "FAILED" },
+        outcome: if succeeded {
+            ValidationOutcome::Unverified
+        } else {
+            ValidationOutcome::Failed
+        },
+        reason,
+    };
+    let Some(plan) = plan else {
+        return unverified("NO_DECLARED_PLAN");
+    };
+    let project_revision = format!("task-revision-{}", task.revision);
+    if plan.project_revision != project_revision {
+        return ValidationVerdict {
+            classification: "STALE",
+            outcome: ValidationOutcome::Unverified,
+            reason: "PLAN_REVISION_STALE",
+        };
+    }
+    let Some(check_id) = declared_check_id else {
+        return unverified("MISSING_CHECK_ID");
+    };
+    if !plan.declares_check(check_id) {
+        return unverified("CHECK_NOT_DECLARED");
+    }
+    if plan.is_check_unresolved(check_id) {
+        return unverified("CHECK_UNRESOLVED");
+    }
+    if !plan.check_is_admitted(check_id) {
+        return unverified("CHECK_NOT_ADMITTED");
+    }
+    if succeeded {
+        ValidationVerdict {
+            classification: "PASSED",
+            outcome: ValidationOutcome::Verified,
+            reason: "DECLARED_CHECK_PASSED",
+        }
+    } else {
+        ValidationVerdict {
+            classification: "FAILED",
+            outcome: ValidationOutcome::Failed,
+            reason: "DECLARED_CHECK_FAILED",
+        }
+    }
+}
+
+fn record_validation_chain(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    envelope: &UICommandEnvelope,
+    program: &str,
+    args: &[String],
+    command: &Value,
+    exit_code: Option<i64>,
+    timed_out: bool,
+    verdict: &ValidationVerdict,
+    validation_plan_id: Option<&str>,
+    declared_check_id: Option<&str>,
+) -> Result<ValidationChain, ToolError> {
+    let task_id = task.task_id.as_str();
+    let project = task.project_id.as_str();
+    let project_revision = format!("task-revision-{}", task.revision);
+    let now_ms = crate::orchestration::now_epoch_millis();
+    let observation_sequence = command
+        .get("eventSequence")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let evidence_id = format!("evidence-{task_id}-{observation_sequence}");
+    let inputs_hash = {
+        let mut material = Vec::new();
+        material.extend_from_slice(program.as_bytes());
+        for argument in args {
+            material.push(0);
+            material.extend_from_slice(argument.as_bytes());
+        }
+        sha256_hex(&material)
+    };
+    let result = if timed_out {
+        EvidenceResult::Error
+    } else if exit_code == Some(0) {
+        EvidenceResult::Passed
+    } else if exit_code.is_some() {
+        EvidenceResult::Failed
+    } else {
+        EvidenceResult::Error
+    };
+    let outcome = verdict.outcome;
+    let classification = verdict.classification;
+    let command_text = if args.is_empty() {
+        program.to_owned()
+    } else {
+        format!("{program} {}", args.join(" "))
+    };
+    let environment_id = format!("host-{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let mut record = EvidenceRecord::from_observation(
+        EvidenceId::new(evidence_id.clone()),
+        TaskId::new(task_id),
+        task_id,
+        EvidenceType::CommandResult,
+        CommandOrSource::command(command_text),
+        result,
+        EvidenceCaptureContext::new(
+            format!("tool.command.executed:{observation_sequence}"),
+            format!("validation.run:{}", envelope.correlation_id),
+            format!("supervisor-session-{}", std::process::id()),
+            project_revision.clone(),
+            VALIDATION_POLICY_VERSION,
+            inputs_hash,
+        ),
+    )
+    .map_err(|error| invalid("EVIDENCE_CAPTURE_REFUSED", error.to_string()))?;
+    record.exit_code = exit_code.and_then(|code| i32::try_from(code).ok());
+    record.captured_at = now_ms;
+    record.environment_identity_id = Some(environment_id.clone());
+    let evidence_sequence = record_evidence(ledger, project, &record, EvidenceProvenance::Observed)
+        .map_err(|error| invalid("EVIDENCE_RECORD_FAILED", error.to_string()))?;
+    let graph = evidence_graph(ledger, project).unwrap_or_else(|_| EvidenceGraph::new());
+    let freshness = freshness_token(graph.freshness(&record.evidence_id));
+
+    let validation_result_id = format!("validation-{evidence_sequence}");
+    let result_check_id = declared_check_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| validation_result_id.clone());
+    let mut validation = ValidationResult::new(
+        TaskId::new(task_id),
+        task_id,
+        result_check_id,
+        project_revision.clone(),
+        outcome,
+        vec![record.evidence_id.clone()],
+    );
+    validation.validation_policy_version = VALIDATION_POLICY_VERSION.to_owned();
+    validation.environment_identity_id = Some(environment_id.clone());
+    validation.recorded_at_ms = now_ms;
+    let validation_sequence = ledger.record_event(
+        project,
+        "validation.completed",
+        Some(task_id),
+        json!({
+            "classification": classification,
+            "program": program,
+            "argumentCount": args.len(),
+            "exitCode": exit_code,
+            "timedOut": timed_out,
+            "validationResultId": validation_result_id.clone(),
+            "checkId": declared_check_id,
+            "validationPlanId": validation_plan_id,
+            "validationReason": verdict.reason,
+            "outcome": outcome.as_str(),
+            "evidenceId": record.evidence_id.as_str(),
+            "evidenceIds": [record.evidence_id.as_str()],
+            "evidenceSequence": evidence_sequence,
+            "freshness": freshness,
+            "projectRevision": project_revision.clone(),
+            "validationPolicyVersion": VALIDATION_POLICY_VERSION,
+            "environmentId": environment_id,
+            "recordedAt": now_ms,
+        }),
+    )?;
+
+    let gates = ledger.list_build_gates(project, task_id, Some(&project_revision))?;
+    let certification_id = format!("certification-{task_id}-{evidence_sequence}");
+    let certification = CertificationDecision::evaluate(
+        certification_id.clone(),
+        TaskId::new(task_id),
+        project_revision.clone(),
+        gates,
+        now_ms,
+    );
+    let certification_outcome = if certification.is_certified() {
+        "CERTIFIED"
+    } else {
+        "NOT_CERTIFIED"
+    };
+    let certification_evidence_ids: Vec<&str> = certification
+        .evidence_ids
+        .iter()
+        .map(EvidenceId::as_str)
+        .collect();
+    let certification_sequence = ledger.record_event(
+        project,
+        "certification.decided",
+        Some(task_id),
+        json!({
+            "certificationId": certification.decision_id,
+            "taskId": task_id,
+            "projectRevision": project_revision,
+            "outcome": certification_outcome,
+            "blockingReasons": certification.blocking_reasons,
+            "gateCount": certification.gates.len(),
+            "evidenceIds": certification_evidence_ids,
+            "validationResultId": validation_result_id,
+            "dependencies": [validation_result_id],
+            "freshness": freshness,
+            "recordedAt": now_ms,
+        }),
+    )?;
+
+    let (completion_sequence, completion_state) = match CompletionDecision::evaluate(
+        format!("completion-{task_id}-{evidence_sequence}"),
+        TaskId::new(task_id),
+        &validation,
+        &certification,
+        &graph,
+        now_ms,
+    ) {
+        Ok(decision) => {
+            let state = if decision.is_completed() {
+                "COMPLETED"
+            } else {
+                "NOT_COMPLETE"
+            };
+            let sequence = ledger.record_event(
+                project,
+                "completion.decided",
+                Some(task_id),
+                json!({
+                    "completionId": decision.decision_id,
+                    "taskId": task_id,
+                    "state": state,
+                    "blockingReasons": decision.blocking_reasons,
+                    "evidenceIds": decision.evidence_ids.iter().map(EvidenceId::as_str).collect::<Vec<_>>(),
+                    "recordedAt": now_ms,
+                }),
+            )?;
+            (Some(sequence), Some(state))
+        }
+        Err(refusal) => {
+            let state = CompletionState::NotComplete.as_str();
+            let sequence = ledger.record_event(
+                project,
+                "completion.decided",
+                Some(task_id),
+                json!({
+                    "completionId": format!("completion-{task_id}-{evidence_sequence}"),
+                    "taskId": task_id,
+                    "state": state,
+                    "blockingReasons": [refusal.to_string()],
+                    "evidenceIds": [record.evidence_id.as_str()],
+                    "recordedAt": now_ms,
+                }),
+            )?;
+            (Some(sequence), Some(state))
+        }
+    };
+
+    Ok(ValidationChain {
+        evidence_id,
+        evidence_sequence,
+        validation_sequence,
+        certification_id,
+        certification_sequence,
+        certification_outcome,
+        completion_sequence,
+        completion_state,
+    })
 }
 
 /// The default snapshot store, beside the supervisor's local state.
@@ -935,6 +1340,7 @@ pub fn default_snapshot_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nirman_evidence::GateStage;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -977,6 +1383,43 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    fn task_revision(ledger: &Ledger) -> String {
+        let task = ledger.task("task-1").expect("task").expect("task exists");
+        format!("task-revision-{}", task.revision)
+    }
+
+    fn validation_plan(
+        plan_id: &str,
+        revision: &str,
+        check_id: &str,
+        binding_outcome: &str,
+    ) -> Value {
+        json!({
+            "plan_id": plan_id,
+            "task_id": "task-1",
+            "project_revision": revision,
+            "affected_nodes": [],
+            "required_checks": [check_id],
+            "focused_checks": [],
+            "expanded_checks": [],
+            "risk_score": 0.0,
+            "device_matrix": [],
+            "resource_reservations": [],
+            "stop_conditions": [],
+            "evidence_requirements": [],
+            "check_bindings": [
+                json!({
+                    "check_id": check_id,
+                    "skill_id": "unit-test-runner",
+                    "outcome": binding_outcome,
+                    "justification": null
+                })
+                .to_string()
+            ],
+            "unresolved_mandatory_checks": []
+        })
     }
 
     #[test]
@@ -1147,20 +1590,558 @@ mod tests {
             "validation.run",
         )
         .expect("validation runs");
-        assert_eq!(result["classification"], "PASSED");
+        // Exit 0 without a declared ValidationPlan is never VERIFIED.
+        assert_eq!(result["classification"], "UNVERIFIED");
+        assert_eq!(result["validationOutcome"], "UNVERIFIED");
+        assert_eq!(result["validationReason"], "NO_DECLARED_PLAN");
         assert_eq!(result["exitCode"], 0);
 
         let events = fixture.ledger.events_after("proj-1", 0).expect("events");
-        assert!(
-            events
-                .iter()
-                .any(|event| event.event_type == "validation.completed")
-        );
+        let completed = events
+            .iter()
+            .find(|event| event.event_type == "validation.completed")
+            .expect("validation.completed event");
+        assert_eq!(completed.payload["outcome"], "UNVERIFIED");
+        assert_eq!(completed.payload["validationReason"], "NO_DECLARED_PLAN");
         assert!(
             events
                 .iter()
                 .any(|event| event.event_type == "tool.command.executed")
         );
+    }
+
+    #[test]
+    fn validation_run_bound_to_admitted_declared_check_is_verified() {
+        let fixture = Fixture::new("validation-plan-bound");
+        let revision = task_revision(&fixture.ledger);
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": validation_plan("plan-1", &revision, "unit-tests", "ADMITTED")
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("validation runs");
+        assert_eq!(result["classification"], "PASSED");
+        assert_eq!(result["validationOutcome"], "VERIFIED");
+        assert_eq!(result["validationReason"], "DECLARED_CHECK_PASSED");
+        assert_eq!(result["validationPlanId"], "plan-1");
+        assert_eq!(result["checkId"], "unit-tests");
+
+        // The declared plan is durable and reloads from the ledger.
+        let persisted = fixture
+            .ledger
+            .validation_plan("proj-1", "plan-1")
+            .expect("plan lookup")
+            .expect("plan persisted");
+        assert_eq!(persisted.project_revision, revision);
+        assert!(persisted.check_is_admitted("unit-tests"));
+
+        let events = fixture.ledger.events_after("proj-1", 0).expect("events");
+        let completed = events
+            .iter()
+            .find(|event| event.event_type == "validation.completed")
+            .expect("validation.completed event");
+        assert_eq!(completed.payload["outcome"], "VERIFIED");
+        assert_eq!(completed.payload["validationPlanId"], "plan-1");
+        assert_eq!(completed.payload["checkId"], "unit-tests");
+    }
+
+    #[test]
+    fn validation_run_with_unmet_declared_expectation_is_not_verified() {
+        let fixture = Fixture::new("validation-plan-unmet");
+        let revision = task_revision(&fixture.ledger);
+        // Exit 0, but the plan does not declare the check being run.
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "instrumentation",
+            "validationPlan": validation_plan("plan-1", &revision, "unit-tests", "ADMITTED")
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("validation runs");
+        assert_eq!(result["exitCode"], 0);
+        assert_eq!(result["classification"], "UNVERIFIED");
+        assert_eq!(result["validationOutcome"], "UNVERIFIED");
+        assert_eq!(result["validationReason"], "CHECK_NOT_DECLARED");
+    }
+
+    #[test]
+    fn validation_run_with_non_admitted_or_unresolved_check_is_not_verified() {
+        let fixture = Fixture::new("validation-plan-binding");
+        let revision = task_revision(&fixture.ledger);
+        let blocked = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": validation_plan("plan-blocked", &revision, "unit-tests", "BLOCKED")
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", blocked),
+            "validation.run",
+        )
+        .expect("validation runs");
+        assert_eq!(result["classification"], "UNVERIFIED");
+        assert_eq!(result["validationOutcome"], "UNVERIFIED");
+        assert_eq!(result["validationReason"], "CHECK_NOT_ADMITTED");
+
+        let mut unresolved_plan =
+            validation_plan("plan-unresolved", &revision, "unit-tests", "ADMITTED");
+        unresolved_plan["unresolved_mandatory_checks"] =
+            json!(["{\"check_id\":\"unit-tests\",\"outcome\":\"NOT_FOUND\"}"]);
+        let unresolved = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": unresolved_plan
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", unresolved),
+            "validation.run",
+        )
+        .expect("validation runs");
+        assert_eq!(result["classification"], "UNVERIFIED");
+        assert_eq!(result["validationReason"], "CHECK_UNRESOLVED");
+    }
+
+    #[test]
+    fn validation_run_with_unknown_plan_is_refused() {
+        let fixture = Fixture::new("validation-plan-missing");
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlanId": "plan-that-does-not-exist"
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        );
+        assert!(matches!(
+            result,
+            Err(ToolError::Invalid {
+                code: "VALIDATION_PLAN_NOT_FOUND",
+                ..
+            })
+        ));
+        let events = fixture.ledger.events_after("proj-1", 0).expect("events");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.event_type == "validation.completed")
+        );
+    }
+
+    #[test]
+    fn validation_run_with_stale_plan_is_not_verified() {
+        let fixture = Fixture::new("validation-plan-stale");
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": validation_plan("plan-stale", "task-revision-0", "unit-tests", "ADMITTED")
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("validation runs");
+        assert_eq!(result["classification"], "STALE");
+        assert_eq!(result["validationOutcome"], "UNVERIFIED");
+        assert_eq!(result["validationReason"], "PLAN_REVISION_STALE");
+    }
+
+    #[test]
+    fn validation_plan_persists_across_reopen_and_invalidates() {
+        use nirman_domain::validation::ValidationPlan;
+
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("nirman-tools-plan-{}-{unique}", std::process::id()));
+        let path = root.join("ledger.sqlite");
+        fs::create_dir_all(&root).expect("root");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger
+            .create_task("proj-1", "task-1", "tool fixture")
+            .expect("task");
+        let plan: ValidationPlan = serde_json::from_value(validation_plan(
+            "plan-durable",
+            "task-revision-1",
+            "unit-tests",
+            "ADMITTED",
+        ))
+        .expect("plan");
+        ledger
+            .record_validation_plan("proj-1", &plan)
+            .expect("record plan");
+        // Identical replay is idempotent; differing content is rejected.
+        ledger
+            .record_validation_plan("proj-1", &plan)
+            .expect("idempotent replay");
+        let mut changed = plan.clone();
+        changed.required_checks.push("instrumentation".to_owned());
+        assert!(matches!(
+            ledger.record_validation_plan("proj-1", &changed),
+            Err(LedgerError::InvalidValidationPlan(_))
+        ));
+        drop(ledger);
+
+        let reopened = Ledger::open(&path).expect("reopen");
+        let loaded = reopened
+            .validation_plan("proj-1", "plan-durable")
+            .expect("lookup")
+            .expect("reloaded plan");
+        assert_eq!(loaded, plan);
+        let listed = reopened
+            .list_validation_plans("proj-1", "task-1", Some("task-revision-1"))
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+
+        let invalidated = reopened
+            .invalidate_validation_plans("proj-1", "task-1", None, "source changed")
+            .expect("invalidate");
+        assert_eq!(invalidated, 1);
+        assert!(
+            reopened
+                .validation_plan("proj-1", "plan-durable")
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(
+            reopened
+                .list_validation_plans("proj-1", "task-1", None)
+                .expect("list")
+                .is_empty()
+        );
+        drop(reopened);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validation_run_emits_every_evidence_chain_stage_linked_and_fresh() {
+        let fixture = Fixture::new("validation-chain");
+        let revision = task_revision(&fixture.ledger);
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": validation_plan("plan-1", &revision, "unit-tests", "ADMITTED")
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("validation runs");
+        let evidence_id = result["evidenceId"]
+            .as_str()
+            .expect("evidence id")
+            .to_owned();
+        let certification_id = result["certificationId"]
+            .as_str()
+            .expect("certification id")
+            .to_owned();
+
+        let events = fixture.ledger.events_after("proj-1", 0).expect("events");
+        let chain: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.event_type.as_str(),
+                    "evidence.recorded"
+                        | "validation.completed"
+                        | "certification.decided"
+                        | "completion.decided"
+                )
+            })
+            .collect();
+        let kinds: Vec<_> = chain
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "evidence.recorded",
+                "validation.completed",
+                "certification.decided",
+                "completion.decided"
+            ]
+        );
+        let evidence = chain[0];
+        let validation = chain[1];
+        let certification = chain[2];
+        let completion = chain[3];
+
+        assert_eq!(json!(evidence.sequence), result["evidenceSequence"]);
+        assert_eq!(evidence.payload["freshness"], "CURRENT");
+        assert_eq!(json!(validation.sequence), result["eventSequence"]);
+        assert_eq!(validation.payload["evidenceId"], evidence_id.as_str());
+        assert_eq!(validation.payload["evidenceIds"], json!([evidence_id]));
+        assert_eq!(validation.payload["freshness"], "FRESH");
+        assert_eq!(validation.payload["outcome"], "VERIFIED");
+        assert_eq!(validation.payload["checkId"], "unit-tests");
+        assert_eq!(validation.payload["validationPlanId"], "plan-1");
+        assert_eq!(
+            validation.payload["validationPolicyVersion"],
+            VALIDATION_POLICY_VERSION
+        );
+        assert_eq!(
+            json!(certification.sequence),
+            result["certificationSequence"]
+        );
+        assert_eq!(
+            certification.payload["certificationId"],
+            certification_id.as_str()
+        );
+        assert_eq!(certification.payload["outcome"], "NOT_CERTIFIED");
+        assert_eq!(certification.payload["gateCount"], 0);
+        assert_eq!(
+            certification.payload["blockingReasons"]
+                .as_array()
+                .map(Vec::len),
+            Some(GateStage::ALL.len())
+        );
+        assert_eq!(json!(completion.sequence), result["completionSequence"]);
+        assert_eq!(completion.payload["state"], "NOT_COMPLETE");
+        assert_eq!(completion.payload["evidenceIds"], json!([evidence_id]));
+        assert!(evidence.sequence < validation.sequence);
+        assert!(validation.sequence < certification.sequence);
+        assert!(certification.sequence < completion.sequence);
+    }
+
+    #[test]
+    fn validation_run_with_missing_gates_blocks_certification_and_completion() {
+        let fixture = Fixture::new("validation-gates");
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"]
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("validation runs");
+        assert_eq!(result["certificationOutcome"], "NOT_CERTIFIED");
+        assert_eq!(result["completionState"], "NOT_COMPLETE");
+
+        let events = fixture.ledger.events_after("proj-1", 0).expect("events");
+        let certification = events
+            .iter()
+            .find(|event| event.event_type == "certification.decided")
+            .expect("certification event");
+        let reasons = certification.payload["blockingReasons"]
+            .as_array()
+            .expect("blocking reasons");
+        assert_eq!(reasons.len(), GateStage::ALL.len());
+        for stage in GateStage::ALL {
+            let expected = format!("the {} gate is missing", stage.as_str());
+            assert!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.as_str() == Some(expected.as_str())),
+                "missing gate reason not reported: {expected}"
+            );
+        }
+
+        let completion = events
+            .iter()
+            .find(|event| event.event_type == "completion.decided")
+            .expect("completion event");
+        let completion_reasons = completion.payload["blockingReasons"]
+            .as_array()
+            .expect("completion reasons");
+        assert!(
+            completion_reasons.iter().any(|reason| reason
+                .as_str()
+                .is_some_and(|text| text.starts_with("certification not certified:"))),
+            "unexpected completion reasons: {completion_reasons:?}"
+        );
+        assert_ne!(completion.payload["state"], "COMPLETED");
+    }
+
+    #[test]
+    fn persisted_gates_drive_certification_and_source_mutation_invalidates_them() {
+        let fixture = Fixture::new("gate-driven-cert");
+        let task = fixture
+            .ledger
+            .task("task-1")
+            .expect("task")
+            .expect("exists");
+        let revision = format!("task-revision-{}", task.revision);
+        let now_ms = crate::orchestration::now_epoch_millis();
+
+        let prereq_evidence = EvidenceRecord::from_observation(
+            EvidenceId::new("evidence-gates-base"),
+            TaskId::new("task-1"),
+            "task-1",
+            EvidenceType::CommandResult,
+            CommandOrSource::command("gradlew assembleDebug"),
+            EvidenceResult::Passed,
+            EvidenceCaptureContext::new(
+                "artifact.build.completed:1",
+                "corr-1",
+                "session-1",
+                revision.clone(),
+                VALIDATION_POLICY_VERSION,
+                "abc",
+            ),
+        )
+        .expect("evidence");
+        record_evidence(
+            &fixture.ledger,
+            "proj-1",
+            &prereq_evidence,
+            EvidenceProvenance::Observed,
+        )
+        .expect("record base evidence");
+
+        for stage in GateStage::ALL {
+            let platform = if stage.is_host_stage() || stage == GateStage::Certification {
+                "windows"
+            } else {
+                "android"
+            };
+            let gate = nirman_evidence::BuildGateRecord {
+                gate_id: format!("gate-{}", stage.as_str()),
+                stage,
+                platform: platform.to_owned(),
+                environment_id: "env-1".to_owned(),
+                revision: revision.clone(),
+                command_or_operation_ref: format!("op:{}", stage.as_str()),
+                evidence_ids: vec![EvidenceId::new("evidence-gates-base")],
+                result: ValidationOutcome::Verified,
+                recorded_at: now_ms,
+            };
+            fixture
+                .ledger
+                .record_build_gate("proj-1", "task-1", &gate)
+                .expect("record gate");
+        }
+
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": validation_plan("plan-1", &revision, "unit-tests", "ADMITTED")
+        });
+        let certified = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload.clone()),
+            "validation.run",
+        )
+        .expect("certified run");
+        assert_eq!(certified["certificationOutcome"], "CERTIFIED");
+        assert_eq!(certified["completionState"], "COMPLETED");
+
+        // Mutating a workspace file invalidates the persisted gates.
+        ToolBroker::new(&fixture.ledger, &fixture.workspace, &fixture.snapshots)
+            .expect("broker")
+            .write("task-1", Path::new("src/main.txt"), "changed", "test write")
+            .expect("write");
+
+        let after_mutation = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("after mutation run");
+        assert_eq!(after_mutation["certificationOutcome"], "NOT_CERTIFIED");
+        assert_eq!(after_mutation["completionState"], "NOT_COMPLETE");
+    }
+
+    #[test]
+    fn validation_evidence_chain_survives_a_reopened_ledger() {
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "nirman-tools-reopen-{}-{unique}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let path = root.join("ledger.sqlite");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger
+            .create_task("proj-1", "task-1", "tool fixture")
+            .expect("task");
+        let payload = json!({
+            "workspaceRoot": workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"]
+        });
+        let result = execute(
+            &ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("validation runs");
+        let evidence_id = result["evidenceId"]
+            .as_str()
+            .expect("evidence id")
+            .to_owned();
+        drop(ledger);
+
+        let reopened = Ledger::open(&path).expect("reopen");
+        let events = reopened.events_after("proj-1", 0).expect("events");
+        let kinds: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.event_type.as_str(),
+                    "evidence.recorded"
+                        | "validation.completed"
+                        | "certification.decided"
+                        | "completion.decided"
+                )
+            })
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "evidence.recorded",
+                "validation.completed",
+                "certification.decided",
+                "completion.decided"
+            ]
+        );
+        let graph = evidence_graph(&reopened, "proj-1").expect("graph");
+        let id = EvidenceId::new(evidence_id);
+        assert!(graph.record(&id).is_some());
+        assert_eq!(graph.freshness(&id), Some(EvidenceFreshness::Current));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

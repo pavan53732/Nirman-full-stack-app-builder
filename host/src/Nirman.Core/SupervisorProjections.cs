@@ -57,13 +57,17 @@ public sealed record SupervisorTaskSnapshot(ulong ProjectionRevision, Supervisor
 /// presentation record, not a canonical schema: it carries the classification,
 /// the process outcome, and the bounded captured streams.
 /// </summary>
-/// <param name="Classification">The supervisor's classification (<c>PASSED</c> or <c>FAILED</c>).</param>
+/// <param name="Classification">The supervisor's classification (<c>PASSED</c>, <c>FAILED</c>, <c>UNVERIFIED</c>, <c>STALE</c>, or <c>TERMINAL</c>).</param>
 /// <param name="ExitCode">The process exit code, when one was produced.</param>
 /// <param name="TimedOut">Whether the command hit its wall-clock limit.</param>
 /// <param name="DurationMilliseconds">The wall-clock duration, when reported.</param>
 /// <param name="StandardOutput">Captured standard output, already bounded by the supervisor.</param>
 /// <param name="StandardError">Captured standard error, already bounded by the supervisor.</param>
 /// <param name="EventSequence">The durable event recorded for the validation, when reported.</param>
+/// <param name="ValidationOutcome">The evidence outcome (<c>VERIFIED</c>, <c>UNVERIFIED</c>, <c>UNAVAILABLE</c>, <c>USER_REQUIRED</c>, <c>FAILED</c>), when reported.</param>
+/// <param name="ValidationReason">Why the run earned its outcome, when reported.</param>
+/// <param name="ValidationPlanId">The declared plan the run was bound to, when reported.</param>
+/// <param name="CheckId">The declared check the run validated, when reported.</param>
 public sealed record SupervisorValidationResult(
     string Classification,
     int? ExitCode,
@@ -71,7 +75,11 @@ public sealed record SupervisorValidationResult(
     long? DurationMilliseconds,
     string StandardOutput,
     string StandardError,
-    ulong? EventSequence)
+    ulong? EventSequence,
+    string? ValidationOutcome = null,
+    string? ValidationReason = null,
+    string? ValidationPlanId = null,
+    string? CheckId = null)
 {
     /// <summary>
     /// The response status this result was read from (build spec §76.3,
@@ -239,6 +247,10 @@ public static class SupervisorProjections
         var exitCode = ReadInt32(result, "exitCode");
         var timedOut = ReadBoolean(result, "timedOut");
         var sequence = ReadUInt64(result, "eventSequence");
+        var outcome = ReadString(result, "validationOutcome");
+        var reason = ReadString(result, "validationReason");
+        var planId = ReadString(result, "validationPlanId");
+        var checkId = ReadString(result, "checkId");
         long? duration = null;
         var stdout = string.Empty;
         var stderr = string.Empty;
@@ -254,7 +266,8 @@ public static class SupervisorProjections
         }
 
         return new SupervisorValidationResult(
-            classification, exitCode, timedOut, duration, stdout, stderr, sequence)
+            classification, exitCode, timedOut, duration, stdout, stderr, sequence,
+            outcome, reason, planId, checkId)
         {
             Status = SupervisorProjectionStatus.Classify(envelope.Status),
         };

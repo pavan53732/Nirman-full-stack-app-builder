@@ -128,7 +128,7 @@ public sealed record SupervisorFailure(
 /// records; it decides nothing. Task, revision, and error state always come
 /// from a supervisor response, never from the page.
 /// <para>
-/// It exposes one typed method for each of the thirty canonical build spec
+/// It exposes one typed method for each of the thirty-five canonical build spec
 /// §76.1 command kinds, an availability view of what this build's supervisor
 /// serves, and the durable event-subscription loop. A command the supervisor
 /// does not serve is refused with
@@ -493,10 +493,49 @@ public sealed class SupervisorSession : IAsyncDisposable
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken)
     {
+        return await RunValidationAsync(
+            projectScope,
+            workspaceRoot,
+            taskId,
+            program,
+            arguments,
+            checkId: null,
+            validationPlanId: null,
+            cancellationToken).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Runs validation bound to a declared check and plan (<c>validation.run</c>).
+    /// </summary>
+    /// <param name="projectScope">The project identity.</param>
+    /// <param name="workspaceRoot">The open project's workspace root.</param>
+    /// <param name="taskId">The task the validation is attributed to.</param>
+    /// <param name="program">The executable to run.</param>
+    /// <param name="arguments">The arguments, each passed as one entry.</param>
+    /// <param name="checkId">The declared check id, when bound.</param>
+    /// <param name="validationPlanId">The declared plan id, when bound.</param>
+    /// <param name="cancellationToken">Cancels the command.</param>
+    /// <returns>The validation classification, process outcome, and captured streams.</returns>
+    public async Task<SupervisorValidationResult> RunValidationAsync(
+        string projectScope,
+        string workspaceRoot,
+        string taskId,
+        string program,
+        IReadOnlyList<string> arguments,
+        string? checkId,
+        string? validationPlanId,
+        CancellationToken cancellationToken)
+    {
         var response = await SendCommandAsync(
             "validation.run",
             projectScope,
-            CommandPayloads.RunValidation(workspaceRoot, taskId, program, arguments),
+            CommandPayloads.RunValidation(
+                workspaceRoot,
+                taskId,
+                program,
+                arguments,
+                checkId,
+                validationPlanId),
             cancellationToken).ConfigureAwait(true);
         return SupervisorProjections.ReadValidationResult(response.Envelope);
     }
@@ -815,6 +854,95 @@ public sealed class SupervisorSession : IAsyncDisposable
             "worker.step",
             projectScope,
             CommandPayloads.WorkerStep(request),
+            cancellationToken);
+
+    /// <summary>Opens a managed terminal session (<c>terminal.open</c>).</summary>
+    /// <param name="projectScope">The project identity.</param>
+    /// <param name="sessionId">The session identity the caller will address.</param>
+    /// <param name="shell">The shell profile: powershell, pwsh, or cmd.</param>
+    /// <param name="columns">The initial terminal width.</param>
+    /// <param name="rows">The initial terminal height.</param>
+    /// <param name="cancellationToken">Cancels the command.</param>
+    /// <returns>The supervisor's response envelope.</returns>
+    public Task<SupervisorCommandResponse> OpenTerminalAsync(
+        string projectScope,
+        string sessionId,
+        string shell,
+        uint columns,
+        uint rows,
+        CancellationToken cancellationToken) =>
+        SendCommandAsync(
+            "terminal.open",
+            projectScope,
+            CommandPayloads.OpenTerminal(sessionId, shell, columns, rows),
+            cancellationToken);
+
+    /// <summary>Sends one line of input to a terminal session (<c>terminal.input</c>).</summary>
+    /// <param name="projectScope">The project identity.</param>
+    /// <param name="sessionId">The open session identity.</param>
+    /// <param name="text">The input text, verbatim.</param>
+    /// <param name="cancellationToken">Cancels the command.</param>
+    /// <returns>The supervisor's response envelope.</returns>
+    public Task<SupervisorCommandResponse> WriteTerminalAsync(
+        string projectScope,
+        string sessionId,
+        string text,
+        CancellationToken cancellationToken) =>
+        SendCommandAsync(
+            "terminal.input",
+            projectScope,
+            CommandPayloads.WriteTerminal(sessionId, text),
+            cancellationToken);
+
+    /// <summary>Reads sequenced terminal output after a sequence (<c>terminal.output</c>).</summary>
+    /// <param name="projectScope">The project identity.</param>
+    /// <param name="sessionId">The session identity.</param>
+    /// <param name="afterSequence">The highest sequence the caller has already applied.</param>
+    /// <param name="cancellationToken">Cancels the command.</param>
+    /// <returns>The supervisor's response envelope.</returns>
+    public Task<SupervisorCommandResponse> ReadTerminalOutputAsync(
+        string projectScope,
+        string sessionId,
+        ulong afterSequence,
+        CancellationToken cancellationToken) =>
+        SendCommandAsync(
+            "terminal.output",
+            projectScope,
+            CommandPayloads.ReadTerminalOutput(sessionId, afterSequence),
+            cancellationToken);
+
+    /// <summary>Resizes a terminal session (<c>terminal.resize</c>).</summary>
+    /// <param name="projectScope">The project identity.</param>
+    /// <param name="sessionId">The open session identity.</param>
+    /// <param name="columns">The new width.</param>
+    /// <param name="rows">The new height.</param>
+    /// <param name="cancellationToken">Cancels the command.</param>
+    /// <returns>The supervisor's response envelope.</returns>
+    public Task<SupervisorCommandResponse> ResizeTerminalAsync(
+        string projectScope,
+        string sessionId,
+        uint columns,
+        uint rows,
+        CancellationToken cancellationToken) =>
+        SendCommandAsync(
+            "terminal.resize",
+            projectScope,
+            CommandPayloads.ResizeTerminal(sessionId, columns, rows),
+            cancellationToken);
+
+    /// <summary>Closes a terminal session and terminates its process tree (<c>terminal.close</c>).</summary>
+    /// <param name="projectScope">The project identity.</param>
+    /// <param name="sessionId">The session identity.</param>
+    /// <param name="cancellationToken">Cancels the command.</param>
+    /// <returns>The supervisor's response envelope.</returns>
+    public Task<SupervisorCommandResponse> CloseTerminalAsync(
+        string projectScope,
+        string sessionId,
+        CancellationToken cancellationToken) =>
+        SendCommandAsync(
+            "terminal.close",
+            projectScope,
+            CommandPayloads.CloseTerminal(sessionId),
             cancellationToken);
 
     /// <summary>

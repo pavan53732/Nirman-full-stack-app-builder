@@ -304,13 +304,13 @@ impl ManagedAvd {
         self.child = Some(child);
         let started = Instant::now();
         let serial = loop {
-            if let Some(child) = self.child.as_mut() {
-                if let Some(status) = child.try_wait().map_err(io_error)? {
-                    self.child = None;
-                    return Err(AvdError::EmulatorExited {
-                        status: status_text(&status),
-                    });
-                }
+            if let Some(child) = self.child.as_mut()
+                && let Some(status) = child.try_wait().map_err(io_error)?
+            {
+                self.child = None;
+                return Err(AvdError::EmulatorExited {
+                    status: status_text(&status),
+                });
             }
             let devices = self.raw_devices().unwrap_or_default();
             if let Some(serial) = new_online_serial(&before, &devices) {

@@ -47,8 +47,8 @@ public sealed record CommandAvailability(
 /// absent from <see cref="CommandRegistry.All"/> is never shown.
 /// </para>
 /// <para>
-/// The supervisor serves twenty-eight of the thirty kinds and refuses two, each
-/// with its own reason: <c>conversation.continue</c> and
+/// The supervisor serves thirty-three of the thirty-five kinds and refuses two,
+/// each with its own reason: <c>conversation.continue</c> and
 /// <c>task.submit_instruction</c>. A reason below is the supervisor's own
 /// wording, so a disabled control explains exactly what the supervisor said.
 /// </para>
@@ -69,6 +69,7 @@ public static class CommandAvailabilityCatalog
     private const string PreviewCoordinatorHandler = "preview coordinator";
     private const string PreviewPromotionHandler = "preview promotion gate";
     private const string WorkerRuntimeHandler = "worker runtime";
+    private const string TerminalSupervisorHandler = "terminal supervisor";
 
     private static readonly Dictionary<string, string> ServedHandlers =
         new(StringComparer.Ordinal)
@@ -101,6 +102,11 @@ public static class CommandAvailabilityCatalog
             ["worker.handoff.acknowledge"] = SchedulerHandler,
             ["worker.reconcile"] = SchedulerHandler,
             ["worker.step"] = WorkerRuntimeHandler,
+            ["terminal.open"] = TerminalSupervisorHandler,
+            ["terminal.input"] = TerminalSupervisorHandler,
+            ["terminal.output"] = TerminalSupervisorHandler,
+            ["terminal.resize"] = TerminalSupervisorHandler,
+            ["terminal.close"] = TerminalSupervisorHandler,
         };
 
     private static readonly Dictionary<string, string> UnavailableReasons =

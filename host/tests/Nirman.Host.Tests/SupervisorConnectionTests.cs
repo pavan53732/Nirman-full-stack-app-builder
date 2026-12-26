@@ -330,7 +330,7 @@ public sealed class SupervisorConnectionTests
         var rust = File.ReadAllText(Path.Combine(repo, "crates", "nirman-ipc", "src", "lib.rs"));
         var registry = Regex.Match(
             rust,
-            @"pub const COMMAND_REGISTRY: \[CommandSpec; 30\] = \[(?<body>.*?)
+            @"pub const COMMAND_REGISTRY: \[CommandSpec; \d+\] = \[(?<body>.*?)
 \];",
             RegexOptions.Singleline);
         Assert.True(registry.Success, "COMMAND_REGISTRY was not found in the Rust crate.");

@@ -44,6 +44,20 @@ impl From<LedgerError> for EvidenceProjectionError {
     }
 }
 
+impl std::fmt::Display for EvidenceProjectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ledger(error) => write!(formatter, "the ledger could not be read: {error}"),
+            Self::Corrupt { sequence, detail } => write!(
+                formatter,
+                "the evidence record at event {sequence} is not restorable: {detail}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EvidenceProjectionError {}
+
 /// Record one evidence observation as a durable event.
 ///
 /// The record is validated before it is stored, so a record that could not

@@ -18,9 +18,9 @@
 //! - [`evaluate_runtime_claim`] durably rejects a model or worker claim that
 //!   has no target observation (fixture C).
 //!
-//! [`BuildGateRecord`] and [`ValidationEnvironment`] mirror the field lists of
-//! TA §84.1 (schema blocks in `nirman-schemas.md`). They are implementation
-//! representations of those records, not second canonical schemas: matching,
+//! [`BuildGateRecord`] is re-exported from `nirman-evidence` (the single
+//! canonical definition, TA §57.12/§84.1). [`ValidationEnvironment`] mirrors
+//! the field list of TA §84.1 (schema blocks in `nirman-schemas.md`); matching,
 //! ordering, and lease rules are behavior owned here, and the field names are
 //! the canonical ones.
 
@@ -75,259 +75,32 @@ impl BuildOperation {
     }
 }
 
-/// One stage of the build and validation chain (TA §84.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BuildGateStage {
-    /// Compile the source.
-    Compile,
-    /// Produce the target artifact.
-    TargetBuild,
-    /// Bundle or package the artifact.
-    Bundle,
-    /// Inspect the produced artifact.
-    ArtifactInspection,
-    /// Install it on the target runtime.
-    Install,
-    /// Launch it on the target runtime.
-    Launch,
-    /// Validate runtime behavior on the target runtime.
-    RuntimeValidation,
-    /// Validate platform-specific facilities on the target runtime.
-    PlatformSpecificValidation,
-    /// Validate recovery behavior on the target runtime.
-    RecoveryValidation,
-    /// Certify the accumulated, bound evidence.
-    Certification,
-}
+/// The build-gate vocabulary is owned by `nirman-evidence` (`gate.rs`, TA
+/// §84.1 and §57.12): this module only re-exports the single canonical
+/// definitions so there is no second schema to drift.
+pub use nirman_evidence::gate::{BuildGateRecord, GateDefect, GateStage as BuildGateStage};
+pub use nirman_evidence::validation::ValidationOutcome as BuildGateResult;
 
-impl BuildGateStage {
-    /// Every stage, in the required order of BS §79.5.
-    pub const ORDER: [Self; 10] = [
-        Self::Compile,
-        Self::TargetBuild,
-        Self::Bundle,
-        Self::ArtifactInspection,
-        Self::Install,
-        Self::Launch,
-        Self::RuntimeValidation,
-        Self::PlatformSpecificValidation,
-        Self::RecoveryValidation,
-        Self::Certification,
-    ];
-
-    /// The canonical field token.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Compile => "compile",
-            Self::TargetBuild => "target_build",
-            Self::Bundle => "bundle",
-            Self::ArtifactInspection => "artifact_inspection",
-            Self::Install => "install",
-            Self::Launch => "launch",
-            Self::RuntimeValidation => "runtime_validation",
-            Self::PlatformSpecificValidation => "platform_specific_validation",
-            Self::RecoveryValidation => "recovery_validation",
-            Self::Certification => "certification",
-        }
-    }
-
-    /// Whether the stage executes on the host and produces host evidence
-    /// (BS §79.5: compile through artifact inspection).
-    pub fn is_host_stage(self) -> bool {
-        matches!(
-            self,
-            Self::Compile | Self::TargetBuild | Self::Bundle | Self::ArtifactInspection
-        )
-    }
-
-    /// Whether the stage requires the target platform and produces target
-    /// evidence only on a matching validation environment (BS §79.5).
-    pub fn is_target_stage(self) -> bool {
-        !self.is_host_stage()
-    }
-}
-
-/// The `result` vocabulary of `BuildGatewayRecord` (TA §84.1), shared with
-/// `ValidationOutcome` in the evidence crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BuildGateResult {
-    /// The stage ran and passed.
-    Verified,
-    /// The stage ran but did not establish a pass.
-    Unverified,
-    /// The stage could not run in this environment.
-    Unavailable,
-    /// A user decision is required before the stage can run.
-    UserRequired,
-    /// The stage ran and failed.
-    Failed,
-}
-
-impl BuildGateResult {
-    /// The canonical token: exactly `BuildGateRecord.result`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Verified => "VERIFIED",
-            Self::Unverified => "UNVERIFIED",
-            Self::Unavailable => "UNAVAILABLE",
-            Self::UserRequired => "USER_REQUIRED",
-            Self::Failed => "FAILED",
-        }
-    }
-
-    /// Whether the result establishes the stage.
-    pub fn is_verified(self) -> bool {
-        matches!(self, Self::Verified)
-    }
-
-    /// The capability classification this result supports.
-    pub fn capability(self) -> CapabilityState {
-        match self {
-            Self::Verified => CapabilityState::Available,
-            Self::Unverified | Self::Failed => CapabilityState::Unavailable,
-            Self::Unavailable => CapabilityState::Unavailable,
-            Self::UserRequired => CapabilityState::UserRequired,
+/// The capability classification a gate result supports.
+fn gate_capability(result: BuildGateResult) -> CapabilityState {
+    match result {
+        BuildGateResult::Verified => CapabilityState::Available,
+        BuildGateResult::UserRequired => CapabilityState::UserRequired,
+        BuildGateResult::Unverified | BuildGateResult::Unavailable | BuildGateResult::Failed => {
+            CapabilityState::Unavailable
         }
     }
 }
 
-/// A defect that makes a [`BuildGateRecord`] unusable as evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GateDefect {
-    /// A required field is empty.
-    EmptyField(&'static str),
-    /// A `VERIFIED` result cites no evidence, which is exactly the
-    /// hallucination the §79.13 fixtures prevent.
-    VerifiedWithoutEvidence,
-    /// A runtime stage is recorded against the host platform, which cannot
-    /// produce target evidence (BS §79.5).
-    RuntimeStageOnHost,
+/// Lane-aware runtime support check over the canonical gate record.
+trait GateSupportsRuntime {
+    /// Whether this record can support target-runtime validation for `lane`.
+    fn supports_runtime(&self, lane: RuntimeLane) -> bool;
 }
 
-impl GateDefect {
-    /// A stable code for logs and typed errors.
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::EmptyField(_) => "GATE_EMPTY_FIELD",
-            Self::VerifiedWithoutEvidence => "GATE_VERIFIED_WITHOUT_EVIDENCE",
-            Self::RuntimeStageOnHost => "GATE_RUNTIME_STAGE_ON_HOST",
-        }
-    }
-}
-
-/// One `BuildGateRecord` of TA §84.1.
-///
-/// The record is the evidence of one stage on one platform. It grants nothing:
-/// a `VERIFIED` record supports the certification decision that consumes it,
-/// and a runtime stage is meaningful only when its `platform` is the target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildGateRecord {
-    /// `gate_id`.
-    pub gate_id: String,
-    /// `stage`.
-    pub stage: BuildGateStage,
-    /// `platform`: the platform the stage executed on.
-    pub platform: String,
-    /// `environment_id`: the environment record the stage ran against.
-    pub environment_id: String,
-    /// `revision`: the source revision the stage observed.
-    pub revision: String,
-    /// `command_or_operation_ref`.
-    pub command_or_operation_ref: String,
-    /// `evidence_ids`: the bound evidence the result rests on.
-    pub evidence_ids: Vec<String>,
-    /// `result`.
-    pub result: BuildGateResult,
-    /// `recorded_at`.
-    pub recorded_at: String,
-}
-
-impl BuildGateRecord {
-    /// A gate record for one stage, with an unverified result and no evidence.
-    pub fn new(
-        gate_id: impl Into<String>,
-        stage: BuildGateStage,
-        platform: impl Into<String>,
-        environment_id: impl Into<String>,
-        revision: impl Into<String>,
-    ) -> Self {
-        Self {
-            gate_id: gate_id.into(),
-            stage,
-            platform: platform.into(),
-            environment_id: environment_id.into(),
-            revision: revision.into(),
-            command_or_operation_ref: String::new(),
-            evidence_ids: Vec::new(),
-            result: BuildGateResult::Unverified,
-            recorded_at: String::new(),
-        }
-    }
-
-    /// Record the operation reference, evidence, and result.
-    pub fn with_result(
-        mut self,
-        command_or_operation_ref: impl Into<String>,
-        evidence_ids: Vec<String>,
-        result: BuildGateResult,
-    ) -> Self {
-        self.command_or_operation_ref = command_or_operation_ref.into();
-        self.evidence_ids = evidence_ids;
-        self.result = result;
-        self
-    }
-
-    /// Validate the record's own invariants.
-    pub fn validate(&self) -> Result<(), GateDefect> {
-        for (field, value) in [
-            ("gateId", &self.gate_id),
-            ("platform", &self.platform),
-            ("environmentId", &self.environment_id),
-            ("revision", &self.revision),
-            ("commandOrOperationRef", &self.command_or_operation_ref),
-            ("recordedAt", &self.recorded_at),
-        ] {
-            if value.trim().is_empty() {
-                return Err(GateDefect::EmptyField(field));
-            }
-        }
-        if self.result.is_verified() && self.evidence_ids.is_empty() {
-            return Err(GateDefect::VerifiedWithoutEvidence);
-        }
-        Ok(())
-    }
-
-    /// Validate against the declared target platform.
-    ///
-    /// A runtime stage recorded against the Windows host is not target
-    /// evidence for a non-Windows target (BS §79.5). It is legitimate for the
-    /// Windows self-build lane, where the target *is* the host. Certification
-    /// is a gate over evidence rather than an observation, so it is exempt.
-    pub fn validate_for_target(&self, target_platform: &str) -> Result<(), GateDefect> {
-        self.validate()?;
-        if self.stage.is_target_stage()
-            && self.stage != BuildGateStage::Certification
-            && self.platform.eq_ignore_ascii_case(HOST_PLATFORM)
-            && !target_platform.eq_ignore_ascii_case(HOST_PLATFORM)
-        {
-            return Err(GateDefect::RuntimeStageOnHost);
-        }
-        Ok(())
-    }
-
-    /// Whether this record is host-platform evidence (BS §79.5).
-    pub fn is_host_evidence(&self) -> bool {
-        self.stage.is_host_stage()
-    }
-
-    /// Whether this record can support target-runtime validation for `lane`:
-    /// a target stage, `VERIFIED`, with evidence, on the lane's platform.
-    pub fn supports_runtime(&self, lane: RuntimeLane) -> bool {
-        self.stage.is_target_stage()
-            && self.stage != BuildGateStage::Certification
-            && self.result.is_verified()
-            && !self.evidence_ids.is_empty()
-            && self.platform.eq_ignore_ascii_case(lane.platform())
+impl GateSupportsRuntime for BuildGateRecord {
+    fn supports_runtime(&self, lane: RuntimeLane) -> bool {
+        self.supports_runtime_on(lane.platform())
     }
 }
 
@@ -890,7 +663,7 @@ impl FourStateObservation {
     /// (BS §79.5, §79.6, §79.16): `SUPPORTED` only when runtime validation is
     /// actually verified.
     pub fn aggregate_status(&self) -> CapabilityStatus {
-        let runtime_capability = self.runtime_state.capability();
+        let runtime_capability = gate_capability(self.runtime_state);
         let maturity = if self.artifact_build.is_verified() {
             CapabilityMaturity::Verified
         } else {
@@ -1112,7 +885,7 @@ pub fn evaluate_runtime_claim(
     gates: &[BuildGateRecord],
     runtime_state: BuildGateResult,
 ) -> Result<(), ClaimRejection> {
-    let target_evidence: Vec<String> = gates
+    let target_evidence: Vec<nirman_domain::ids::EvidenceId> = gates
         .iter()
         .filter(|gate| gate.supports_runtime(claim.lane))
         .flat_map(|gate| gate.evidence_ids.iter().cloned())
@@ -1797,30 +1570,35 @@ mod tests {
         )
         .with_result(
             "operation-1",
-            vec![format!("evidence-{}", stage.as_str())],
+            vec![nirman_domain::ids::EvidenceId::new(format!(
+                "evidence-{}",
+                stage.as_str()
+            ))],
             BuildGateResult::Verified,
         )
     }
+
+    const RECORDED_AT: u64 = 1_700_000_000_000;
 
     #[test]
     fn a_verified_gate_without_evidence_is_a_defect() {
         let mut gate = verified(BuildGateStage::Compile, HOST_PLATFORM);
         gate.evidence_ids.clear();
-        gate.recorded_at = "2026-12-17T00:00:00Z".to_string();
+        gate.recorded_at = RECORDED_AT;
         assert_eq!(gate.validate(), Err(GateDefect::VerifiedWithoutEvidence));
         assert_eq!(
             GateDefect::VerifiedWithoutEvidence.code(),
             "GATE_VERIFIED_WITHOUT_EVIDENCE"
         );
         let mut valid = verified(BuildGateStage::Compile, HOST_PLATFORM);
-        valid.recorded_at = "2026-12-17T00:00:00Z".to_string();
+        valid.recorded_at = RECORDED_AT;
         assert_eq!(valid.validate(), Ok(()));
     }
 
     #[test]
     fn a_runtime_stage_recorded_against_the_host_is_a_defect_for_an_android_target() {
         let mut gate = verified(BuildGateStage::Launch, HOST_PLATFORM);
-        gate.recorded_at = "2026-12-17T00:00:00Z".to_string();
+        gate.recorded_at = RECORDED_AT;
         assert_eq!(gate.validate(), Ok(()));
         assert_eq!(
             gate.validate_for_target(ANDROID),
@@ -1830,7 +1608,7 @@ mod tests {
         // same record is legitimate there.
         assert_eq!(gate.validate_for_target(WINDOWS), Ok(()));
         let mut target = verified(BuildGateStage::Launch, ANDROID);
-        target.recorded_at = "2026-12-17T00:00:00Z".to_string();
+        target.recorded_at = RECORDED_AT;
         assert_eq!(target.validate_for_target(ANDROID), Ok(()));
     }
 

@@ -19,8 +19,11 @@ use crate::worker_lease::{
 };
 use nirman_domain::attempt::ProviderRequestAttempt;
 use nirman_domain::effects::{ExternalEffectRecord, ReconciliationState};
+use nirman_domain::ids::EvidenceId;
 use nirman_domain::lifecycle::{ProductLifecycleState, TaskExecutionState};
 use nirman_domain::provider::{ProviderProfile, UsageRecord};
+use nirman_domain::validation::ValidationPlan;
+use nirman_evidence::{BuildGateRecord, GateStage, ValidationOutcome};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -460,6 +463,10 @@ pub enum LedgerError {
         /// The revision the ledger holds.
         observed: u64,
     },
+    /// A `BuildGateRecord` failed validation or had a malformed stored field.
+    InvalidBuildGate(String),
+    /// A `ValidationPlan` failed validation or had a malformed stored field.
+    InvalidValidationPlan(String),
 }
 
 impl std::fmt::Display for LedgerError {
@@ -738,6 +745,10 @@ impl std::fmt::Display for LedgerError {
                 f,
                 "task {task_id} is at revision {observed}, not the instruction's {expected}"
             ),
+            Self::InvalidBuildGate(reason) => write!(f, "invalid build gate record: {reason}"),
+            Self::InvalidValidationPlan(reason) => {
+                write!(f, "invalid validation plan: {reason}")
+            }
         }
     }
 }
@@ -1441,6 +1452,53 @@ impl Ledger {
         )?;
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+            params![now_epoch() as i64],
+        )?;
+        // Schema version 12: durable revision-bound BuildGateRecord rows (TA §84.2).
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS build_gate_records (
+                gate_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                environment_id TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                command_or_operation_ref TEXT NOT NULL,
+                evidence_ids TEXT NOT NULL,
+                result TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                invalidated_at INTEGER,
+                invalidation_reason TEXT
+            );
+            CREATE INDEX IF NOT EXISTS build_gate_records_by_task_revision
+                ON build_gate_records(project_id, task_id, revision, stage, recorded_at);
+            "#,
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (12, ?1)",
+            params![now_epoch() as i64],
+        )?;
+        // Schema version 13: durable declared ValidationPlan rows (schema §2.49, TA §58.9).
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS validation_plans (
+                plan_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                project_revision TEXT NOT NULL,
+                body TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                invalidated_at INTEGER,
+                invalidation_reason TEXT
+            );
+            CREATE INDEX IF NOT EXISTS validation_plans_by_task_revision
+                ON validation_plans(project_id, task_id, project_revision, recorded_at);
+            "#,
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
             params![now_epoch() as i64],
         )?;
         migration.commit()?;
@@ -2894,6 +2952,324 @@ impl Ledger {
             sessions.push(row_to_terminal_session(row)?);
         }
         Ok(sessions)
+    }
+
+    /// Persist one canonical `BuildGateRecord` (`nirman-schemas.md` §2.112, TA §84.2).
+    pub fn record_build_gate(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        gate: &BuildGateRecord,
+    ) -> Result<(), LedgerError> {
+        gate.validate()
+            .map_err(|defect| LedgerError::InvalidBuildGate(defect.code().to_owned()))?;
+        let evidence_ids_json = serde_json::to_string(
+            &gate
+                .evidence_ids
+                .iter()
+                .map(EvidenceId::as_str)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| LedgerError::InvalidBuildGate(error.to_string()))?;
+        let connection = self.connection.lock().expect("ledger mutex");
+        connection.execute(
+            "INSERT INTO build_gate_records
+             (gate_id, project_id, task_id, stage, platform, environment_id, revision,
+              command_or_operation_ref, evidence_ids, result, recorded_at, invalidated_at, invalidation_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL)
+             ON CONFLICT(gate_id) DO UPDATE SET
+               project_id = excluded.project_id,
+               task_id = excluded.task_id,
+               stage = excluded.stage,
+               platform = excluded.platform,
+               environment_id = excluded.environment_id,
+               revision = excluded.revision,
+               command_or_operation_ref = excluded.command_or_operation_ref,
+               evidence_ids = excluded.evidence_ids,
+               result = excluded.result,
+               recorded_at = excluded.recorded_at,
+               invalidated_at = NULL,
+               invalidation_reason = NULL",
+            params![
+                gate.gate_id,
+                project_id,
+                task_id,
+                gate.stage.as_str(),
+                gate.platform,
+                gate.environment_id,
+                gate.revision,
+                gate.command_or_operation_ref,
+                evidence_ids_json,
+                gate.result.as_str(),
+                gate.recorded_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List active (non-invalidated) `BuildGateRecord`s for a task, optionally filtered by revision.
+    pub fn list_build_gates(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        revision: Option<&str>,
+    ) -> Result<Vec<BuildGateRecord>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+        )> {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            ))
+        };
+        let raw_rows = if let Some(rev) = revision {
+            let mut statement = connection.prepare(
+                "SELECT gate_id, stage, platform, environment_id, revision,
+                        command_or_operation_ref, evidence_ids, result, recorded_at
+                 FROM build_gate_records
+                 WHERE project_id = ?1 AND task_id = ?2 AND revision = ?3 AND invalidated_at IS NULL
+                 ORDER BY recorded_at ASC, rowid ASC",
+            )?;
+            let iter = statement.query_map(params![project_id, task_id, rev], map_row)?;
+            iter.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut statement = connection.prepare(
+                "SELECT gate_id, stage, platform, environment_id, revision,
+                        command_or_operation_ref, evidence_ids, result, recorded_at
+                 FROM build_gate_records
+                 WHERE project_id = ?1 AND task_id = ?2 AND invalidated_at IS NULL
+                 ORDER BY recorded_at ASC, rowid ASC",
+            )?;
+            let iter = statement.query_map(params![project_id, task_id], map_row)?;
+            iter.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut records = Vec::with_capacity(raw_rows.len());
+        for (
+            gate_id,
+            stage_str,
+            platform,
+            environment_id,
+            rev,
+            command_or_operation_ref,
+            evidence_ids_json,
+            result_str,
+            recorded_at,
+        ) in raw_rows
+        {
+            let stage = GateStage::parse(&stage_str).ok_or_else(|| {
+                LedgerError::InvalidBuildGate(format!("unknown stage '{stage_str}'"))
+            })?;
+            let result = ValidationOutcome::parse(&result_str).ok_or_else(|| {
+                LedgerError::InvalidBuildGate(format!("unknown result '{result_str}'"))
+            })?;
+            let evidence_strs: Vec<String> = serde_json::from_str(&evidence_ids_json)
+                .map_err(|error| LedgerError::InvalidBuildGate(error.to_string()))?;
+            let evidence_ids = evidence_strs.into_iter().map(EvidenceId::new).collect();
+            records.push(BuildGateRecord {
+                gate_id,
+                stage,
+                platform,
+                environment_id,
+                revision: rev,
+                command_or_operation_ref,
+                evidence_ids,
+                result,
+                recorded_at: recorded_at.max(0) as u64,
+            });
+        }
+        Ok(records)
+    }
+
+    /// Invalidate active `BuildGateRecord`s for a task (or a specific revision) when a dependency changes (TA §84.2).
+    pub fn invalidate_build_gates(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        revision: Option<&str>,
+        reason: &str,
+    ) -> Result<usize, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let now = now_epoch() as i64;
+        let updated = if let Some(rev) = revision {
+            connection.execute(
+                "UPDATE build_gate_records
+                 SET invalidated_at = ?1, invalidation_reason = ?2
+                 WHERE project_id = ?3 AND task_id = ?4 AND revision = ?5 AND invalidated_at IS NULL",
+                params![now, reason, project_id, task_id, rev],
+            )?
+        } else {
+            connection.execute(
+                "UPDATE build_gate_records
+                 SET invalidated_at = ?1, invalidation_reason = ?2
+                 WHERE project_id = ?3 AND task_id = ?4 AND invalidated_at IS NULL",
+                params![now, reason, project_id, task_id],
+            )?
+        };
+        Ok(updated)
+    }
+
+    /// Persist one declared `ValidationPlan` (schema §2.49, TA §58.9).
+    ///
+    /// Recording the same `plan_id` again with identical content is
+    /// idempotent; a differing record under an existing `plan_id` is rejected.
+    pub fn record_validation_plan(
+        &self,
+        project_id: &str,
+        plan: &ValidationPlan,
+    ) -> Result<(), LedgerError> {
+        if plan.plan_id.trim().is_empty() {
+            return Err(LedgerError::InvalidValidationPlan(
+                "plan_id must not be empty".to_owned(),
+            ));
+        }
+        if plan.task_id.trim().is_empty() {
+            return Err(LedgerError::InvalidValidationPlan(
+                "task_id must not be empty".to_owned(),
+            ));
+        }
+        if plan.project_revision.trim().is_empty() {
+            return Err(LedgerError::InvalidValidationPlan(
+                "project_revision must not be empty".to_owned(),
+            ));
+        }
+        let body = serde_json::to_string(plan)
+            .map_err(|error| LedgerError::InvalidValidationPlan(error.to_string()))?;
+        let connection = self.connection.lock().expect("ledger mutex");
+        let existing: Option<String> = connection
+            .query_row(
+                "SELECT body FROM validation_plans WHERE plan_id = ?1 AND project_id = ?2",
+                params![plan.plan_id, project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing == body {
+                return Ok(());
+            }
+            return Err(LedgerError::InvalidValidationPlan(format!(
+                "plan {} already exists with different content",
+                plan.plan_id
+            )));
+        }
+        connection.execute(
+            "INSERT INTO validation_plans
+             (plan_id, project_id, task_id, project_revision, body, recorded_at,
+              invalidated_at, invalidation_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
+            params![
+                plan.plan_id,
+                project_id,
+                plan.task_id,
+                plan.project_revision,
+                body,
+                now_epoch() as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load one active (non-invalidated) `ValidationPlan` for a project.
+    pub fn validation_plan(
+        &self,
+        project_id: &str,
+        plan_id: &str,
+    ) -> Result<Option<ValidationPlan>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let body: Option<String> = connection
+            .query_row(
+                "SELECT body FROM validation_plans
+                 WHERE project_id = ?1 AND plan_id = ?2 AND invalidated_at IS NULL",
+                params![project_id, plan_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        body.map(|body| {
+            serde_json::from_str(&body)
+                .map_err(|error| LedgerError::InvalidValidationPlan(error.to_string()))
+        })
+        .transpose()
+    }
+
+    /// List active `ValidationPlan`s for a task, optionally filtered by revision.
+    pub fn list_validation_plans(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        revision: Option<&str>,
+    ) -> Result<Vec<ValidationPlan>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let bodies: Vec<String> = if let Some(rev) = revision {
+            let mut statement = connection.prepare(
+                "SELECT body FROM validation_plans
+                 WHERE project_id = ?1 AND task_id = ?2 AND project_revision = ?3
+                   AND invalidated_at IS NULL
+                 ORDER BY recorded_at ASC, rowid ASC",
+            )?;
+            let rows = statement.query_map(params![project_id, task_id, rev], |row| row.get(0))?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        } else {
+            let mut statement = connection.prepare(
+                "SELECT body FROM validation_plans
+                 WHERE project_id = ?1 AND task_id = ?2 AND invalidated_at IS NULL
+                 ORDER BY recorded_at ASC, rowid ASC",
+            )?;
+            let rows = statement.query_map(params![project_id, task_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        };
+        bodies
+            .into_iter()
+            .map(|body| {
+                serde_json::from_str(&body)
+                    .map_err(|error| LedgerError::InvalidValidationPlan(error.to_string()))
+            })
+            .collect()
+    }
+
+    /// Invalidate active `ValidationPlan`s for a task (or a specific revision)
+    /// when a dependency changes (BS §52.10.1, TA §58.9).
+    pub fn invalidate_validation_plans(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        revision: Option<&str>,
+        reason: &str,
+    ) -> Result<usize, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let now = now_epoch() as i64;
+        let updated = if let Some(rev) = revision {
+            connection.execute(
+                "UPDATE validation_plans
+                 SET invalidated_at = ?1, invalidation_reason = ?2
+                 WHERE project_id = ?3 AND task_id = ?4 AND project_revision = ?5
+                   AND invalidated_at IS NULL",
+                params![now, reason, project_id, task_id, rev],
+            )?
+        } else {
+            connection.execute(
+                "UPDATE validation_plans
+                 SET invalidated_at = ?1, invalidation_reason = ?2
+                 WHERE project_id = ?3 AND task_id = ?4 AND invalidated_at IS NULL",
+                params![now, reason, project_id, task_id],
+            )?
+        };
+        Ok(updated)
     }
 
     /// Append one sequenced output chunk. A duplicate sequence is ignored.
@@ -5435,5 +5811,55 @@ mod tests {
             .collect();
         assert_eq!(stale_events.len(), 1);
         assert_eq!(stale_events[0].payload["checkpointId"], "cp-1");
+    }
+
+    #[test]
+    fn build_gate_records_persist_across_reopen_and_invalidate_on_dependency_change() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "nirman-build-gate-ledger-{}-{unique}.db",
+            std::process::id()
+        ));
+        let gate = BuildGateRecord {
+            gate_id: "gate-compile-1".to_owned(),
+            stage: GateStage::Compile,
+            platform: "windows".to_owned(),
+            environment_id: "host-windows-x86_64".to_owned(),
+            revision: "task-revision-1".to_owned(),
+            command_or_operation_ref: "gradlew compileDebugKotlin".to_owned(),
+            evidence_ids: vec![EvidenceId::new("evidence-t-1")],
+            result: ValidationOutcome::Verified,
+            recorded_at: 1_700_000_000_000,
+        };
+
+        {
+            let ledger = Ledger::open(&db_path).expect("open ledger");
+            ledger
+                .create_task("proj-1", "task-1", "build")
+                .expect("task");
+            ledger
+                .record_build_gate("proj-1", "task-1", &gate)
+                .expect("record gate");
+        }
+
+        let reopened = Ledger::open(&db_path).expect("reopen ledger");
+        let loaded = reopened
+            .list_build_gates("proj-1", "task-1", Some("task-revision-1"))
+            .expect("list gates");
+        assert_eq!(loaded, vec![gate.clone()]);
+
+        let invalidated = reopened
+            .invalidate_build_gates("proj-1", "task-1", None, "source workspace mutated")
+            .expect("invalidate gates");
+        assert_eq!(invalidated, 1);
+        let after = reopened
+            .list_build_gates("proj-1", "task-1", Some("task-revision-1"))
+            .expect("list after invalidation");
+        assert!(after.is_empty());
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

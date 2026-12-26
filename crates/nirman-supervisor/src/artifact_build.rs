@@ -16,11 +16,17 @@
 
 use crate::tools::{ToolBroker, ToolError, default_snapshot_root};
 use nirman_android::build::{
-    BuildArtifact, BuildExecutorError, GradleBuildExecutor, ProcessRunner,
+    BuildArtifact, BuildClassification, BuildExecutorError, GradleBuildExecutor, ProcessRunner,
 };
 use nirman_control_plane::Ledger;
+use nirman_domain::ids::{EvidenceId, TaskId};
+use nirman_evidence::{
+    BuildGateRecord, CommandOrSource, EvidenceCaptureContext, EvidenceProvenance, EvidenceRecord,
+    EvidenceResult, EvidenceType, GateStage, ValidationOutcome,
+};
 use nirman_ipc::UICommandEnvelope;
 use nirman_policy::PolicyRequest;
+use nirman_supervisor::evidence_projection::record_evidence;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -239,12 +245,13 @@ pub fn execute_with<R: ProcessRunner>(
         .chain(request.tasks.iter().cloned())
         .collect::<Vec<_>>()
         .join(" ");
-    broker.authorize(&PolicyRequest::execute(command_line))?;
+    broker.authorize(&PolicyRequest::execute(&command_line))?;
 
-    let project_id = ledger
+    let task_record = ledger
         .task(&request.task_id)?
-        .map(|task| task.project_id)
         .ok_or_else(|| invalid("TASK_NOT_FOUND", "the named task does not exist"))?;
+    let project_id = task_record.project_id.clone();
+    let project_revision = format!("task-revision-{}", task_record.revision);
 
     ledger.record_event(
         &project_id,
@@ -291,7 +298,7 @@ pub fn execute_with<R: ProcessRunner>(
         .collect();
     let diagnostic_count = outcome.diagnostics.len();
 
-    ledger.record_event(
+    let completed_sequence = ledger.record_event(
         &project_id,
         "artifact.build.completed",
         Some(&request.task_id),
@@ -303,6 +310,81 @@ pub fn execute_with<R: ProcessRunner>(
             "diagnosticCount": diagnostic_count,
         }),
     )?;
+
+    let now_ms = crate::orchestration::now_epoch_millis();
+    let evidence_id = format!("evidence-build-{}-{completed_sequence}", request.task_id);
+    let evidence_type = if outcome.artifacts.is_empty() {
+        EvidenceType::CommandResult
+    } else {
+        EvidenceType::BuildArtifact
+    };
+    let evidence_result = match outcome.classification {
+        BuildClassification::Success => EvidenceResult::Passed,
+        BuildClassification::BuildFailed => EvidenceResult::Failed,
+        _ => EvidenceResult::Error,
+    };
+    let gate_result = match outcome.classification {
+        BuildClassification::Success => ValidationOutcome::Verified,
+        BuildClassification::UnavailableToolchain => ValidationOutcome::Unavailable,
+        _ => ValidationOutcome::Failed,
+    };
+    let inputs_hash = sha256_hex(command_line.as_bytes());
+    if let Ok(mut evidence) = EvidenceRecord::from_observation(
+        EvidenceId::new(evidence_id.clone()),
+        TaskId::new(&request.task_id),
+        &request.task_id,
+        evidence_type,
+        CommandOrSource::command(command_line.clone()),
+        evidence_result,
+        EvidenceCaptureContext::new(
+            format!("artifact.build.completed:{completed_sequence}"),
+            format!("artifact.build:{}", envelope.correlation_id),
+            format!("supervisor-session-{}", std::process::id()),
+            project_revision.clone(),
+            "nirman-build-gate-1",
+            inputs_hash,
+        ),
+    ) {
+        evidence.exit_code = outcome.exit_code;
+        evidence.captured_at = now_ms;
+        let environment_id = format!("host-{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        evidence.environment_identity_id = Some(environment_id.clone());
+        if record_evidence(ledger, &project_id, &evidence, EvidenceProvenance::Observed).is_ok() {
+            let mut stages = vec![GateStage::Compile, GateStage::TargetBuild];
+            let has_bundle = request
+                .tasks
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("bundle"))
+                || outcome
+                    .artifacts
+                    .iter()
+                    .any(|a| a.relative_path.ends_with(".aab"));
+            if has_bundle {
+                stages.push(GateStage::Bundle);
+            }
+            if !outcome.artifacts.is_empty() {
+                stages.push(GateStage::ArtifactInspection);
+            }
+            for stage in stages {
+                let gate = BuildGateRecord {
+                    gate_id: format!(
+                        "gate-{}-{}-{completed_sequence}",
+                        request.task_id,
+                        stage.as_str()
+                    ),
+                    stage,
+                    platform: std::env::consts::OS.to_owned(),
+                    environment_id: environment_id.clone(),
+                    revision: project_revision.clone(),
+                    command_or_operation_ref: command_line.clone(),
+                    evidence_ids: vec![evidence.evidence_id.clone()],
+                    result: gate_result,
+                    recorded_at: now_ms,
+                };
+                let _ = ledger.record_build_gate(&project_id, &request.task_id, &gate);
+            }
+        }
+    }
 
     Ok(json!({
         "classification": outcome.classification.as_str(),

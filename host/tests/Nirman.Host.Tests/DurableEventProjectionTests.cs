@@ -553,6 +553,82 @@ public sealed class DurableEventProjectionTests
             problem => problem.Contains("OBSERVATION", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Certification_and_completion_decisions_project_into_the_evidence_chain()
+    {
+        var reducer = Applied(
+            Event(1, "evidence.recorded", EvidenceRecorded),
+            Event(2, "validation.completed", ValidationCompleted),
+            Event(3, "certification.decided", """
+                {
+                  "certificationId": "cert-1",
+                  "outcome": "CERTIFIED",
+                  "gateCount": 10,
+                  "blockingReasons": [],
+                  "validationResultId": "validation.completed:2",
+                  "dependencies": ["validation.completed:2"],
+                  "freshness": "FRESH"
+                }
+                """),
+            Event(4, "completion.decided", """
+                {
+                  "completionId": "comp-1",
+                  "state": "COMPLETED",
+                  "blockingReasons": [],
+                  "evidenceIds": ["evidence-install"]
+                }
+                """));
+
+        var payload = reducer.LatestPayload(EventProjectionKind.Evidence) ?? default;
+        var steps = EvidenceChainProjection.Read(payload.GetProperty("steps"), out var problems);
+
+        Assert.Empty(problems);
+        Assert.Equal(4, steps.Count);
+        Assert.Equal(EvidenceChainStage.CertificationDecision, steps[2].Stage);
+        Assert.Equal("cert-1", steps[2].Id);
+        Assert.Equal("CERTIFIED (10 gates)", steps[2].Summary);
+        Assert.True(steps[2].IsFresh);
+        Assert.Equal(EvidenceChainStage.CompletionDecision, steps[3].Stage);
+        Assert.Equal("comp-1", steps[3].Id);
+        Assert.Equal("COMPLETED (1 evidence)", steps[3].Summary);
+        Assert.True(steps[3].IsFresh);
+    }
+
+    [Fact]
+    public void Uncertified_decision_blocks_completion_in_evidence_projection()
+    {
+        var reducer = Applied(
+            Event(1, "evidence.recorded", EvidenceRecorded),
+            Event(2, "validation.completed", ValidationCompleted),
+            Event(3, "certification.decided", """
+                {
+                  "certificationId": "cert-2",
+                  "outcome": "NOT_CERTIFIED",
+                  "gateCount": 1,
+                  "blockingReasons": ["the install gate is missing"],
+                  "dependencies": ["validation.completed:2"],
+                  "freshness": "FRESH"
+                }
+                """),
+            Event(4, "completion.decided", """
+                {
+                  "completionId": "comp-2",
+                  "state": "NOT_COMPLETE",
+                  "blockingReasons": ["certification not certified: the install gate is missing"],
+                  "evidenceIds": ["evidence-install"]
+                }
+                """));
+
+        var payload = reducer.LatestPayload(EventProjectionKind.Evidence) ?? default;
+        var steps = EvidenceChainProjection.Read(payload.GetProperty("steps"), out _);
+        var view = EvidenceChainProjection.Build(steps);
+
+        Assert.False(view.CanSupportCompletion);
+        Assert.False(steps[2].IsFresh);
+        Assert.False(steps[3].IsFresh);
+        Assert.Contains("the install gate is missing", steps[2].InvalidationReason, StringComparison.Ordinal);
+    }
+
     // --- continuity ------------------------------------------------------
 
     [Fact]

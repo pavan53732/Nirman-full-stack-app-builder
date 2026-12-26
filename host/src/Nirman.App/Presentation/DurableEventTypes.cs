@@ -83,6 +83,12 @@ public static class DurableEventTypes
     /// <summary>A validation command completed (<c>tools.rs</c>).</summary>
     public const string ValidationCompleted = "validation.completed";
 
+    /// <summary>A build-gate certification decision was recorded (<c>tools.rs</c>).</summary>
+    public const string CertificationDecided = "certification.decided";
+
+    /// <summary>A completion evaluation decision was recorded (<c>tools.rs</c>).</summary>
+    public const string CompletionDecided = "completion.decided";
+
     /// <summary>A task transition committed (<c>ledger.rs</c>).</summary>
     public const string TaskStateChanged = "task.state_changed";
 

@@ -248,7 +248,7 @@ public sealed class E2ETransportCommandSuite
     }
 
     /// <summary>
-    /// BS §76.1: all thirty registered command kinds reach a handler. Over one
+    /// BS §76.1: all thirty-five registered command kinds reach a handler. Over one
     /// handshaken connection a real <see cref="SupervisorConnection"/> sends one
     /// envelope per registry entry, in registry order, and every reply is either
     /// a served response or a typed domain refusal. No kind answers
@@ -349,11 +349,11 @@ public sealed class E2ETransportCommandSuite
         }
 
         _output.WriteLine(
-            $"SUMMARY handled={served + refused}/30 served={served} typedRefusals={refused} "
+            $"SUMMARY handled={served + refused}/35 served={served} typedRefusals={refused} "
             + $"unavailableOrUnknown={unserved.Count}");
 
-        Assert.Equal(30, CommandRegistry.All.Count);
-        Assert.Equal(30, served + refused);
+        Assert.Equal(35, CommandRegistry.All.Count);
+        Assert.Equal(35, served + refused);
         Assert.Empty(unserved);
 
         // The served half is not a formality: these kinds really mutated durable
@@ -548,6 +548,11 @@ public sealed class E2ETransportCommandSuite
             ["task.submit_instruction"] = CommandPayloads.SubmitInstruction("task-e2e", "use a dark theme"),
             ["task.pause"] = CommandPayloads.TaskLifecycle("task-e2e"),
             ["connection.reconnect"] = CommandPayloads.Reconnect(0),
+            ["terminal.open"] = CommandPayloads.OpenTerminal("terminal-e2e", "cmd"),
+            ["terminal.input"] = CommandPayloads.WriteTerminal("terminal-e2e", "echo nirman"),
+            ["terminal.output"] = CommandPayloads.ReadTerminalOutput("terminal-e2e"),
+            ["terminal.resize"] = CommandPayloads.ResizeTerminal("terminal-e2e", 100, 30),
+            ["terminal.close"] = CommandPayloads.CloseTerminal("terminal-e2e"),
         };
     }
 

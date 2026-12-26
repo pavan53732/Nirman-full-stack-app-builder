@@ -6,13 +6,15 @@
 //! output.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
+use crate::win32_pipe::ConPtySession;
 use nirman_control_plane::{Ledger, LedgerError, TerminalSessionRecord};
 use nirman_ipc::UICommandEnvelope;
+use nirman_policy::{PolicyEngine, PolicyRequest, SandboxProfile};
 use serde_json::{Value, json};
 
 /// Per-supervisor terminal process registry.
@@ -21,9 +23,17 @@ pub struct TerminalManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
+#[cfg(windows)]
 struct Session {
-    child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    conpty: ConPtySession,
+    pending: Arc<Mutex<Vec<(String, String)>>>,
+    next_sequence: Arc<AtomicU64>,
+}
+
+#[cfg(not(windows))]
+struct Session {
+    child: Mutex<std::process::Child>,
+    stdin: Mutex<std::process::ChildStdin>,
     pending: Arc<Mutex<Vec<(String, String)>>>,
     next_sequence: Arc<AtomicU64>,
 }
@@ -41,6 +51,8 @@ pub enum TerminalError {
     Closed(String),
     /// The shell process could not be started or written to.
     Process(String),
+    /// The policy authority did not allow the terminal command.
+    Denied(String),
 }
 
 impl std::fmt::Display for TerminalError {
@@ -51,6 +63,9 @@ impl std::fmt::Display for TerminalError {
             Self::NotFound(id) => write!(formatter, "terminal session '{id}' does not exist"),
             Self::Closed(id) => write!(formatter, "terminal session '{id}' is closed"),
             Self::Process(detail) => write!(formatter, "terminal process error: {detail}"),
+            Self::Denied(detail) => {
+                write!(formatter, "terminal command denied by policy: {detail}")
+            }
         }
     }
 }
@@ -100,44 +115,99 @@ fn open(
         .clamp(20, 400);
     let rows = optional_u32(payload, "rows").unwrap_or(30).clamp(5, 200);
     let program = shell_program(&shell);
-    let mut command = Command::new(program);
-    if shell.eq_ignore_ascii_case("powershell") || shell.eq_ignore_ascii_case("pwsh") {
-        command.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]);
+    let arguments: &[&str] =
+        if shell.eq_ignore_ascii_case("powershell") || shell.eq_ignore_ascii_case("pwsh") {
+            #[cfg(windows)]
+            {
+                &["-NoLogo", "-NoProfile", "-NoExit"]
+            }
+            #[cfg(not(windows))]
+            {
+                &["-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]
+            }
+        } else {
+            &[]
+        };
+    let workspace_root = match optional_text(payload, "workspaceRoot") {
+        Some(root) => std::path::PathBuf::from(root),
+        None => std::env::current_dir()
+            .map_err(|error| TerminalError::Denied(format!("no workspace root: {error}")))?,
+    };
+    let command_line = std::iter::once(program)
+        .chain(arguments.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let decision = PolicyEngine::new(&workspace_root).evaluate(
+        &PolicyRequest::execute(command_line)
+            .with_sandbox_profile(SandboxProfile::RestrictedProcess),
+    );
+    if !decision.is_allowed() {
+        return Err(TerminalError::Denied(format!(
+            "{}: {}",
+            decision.matched_rule, decision.reason
+        )));
     }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| TerminalError::Process(error.to_string()))?;
-    let process_id = child.id();
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| TerminalError::Process("shell stdin is unavailable".to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| TerminalError::Process("shell stdout is unavailable".to_string()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| TerminalError::Process("shell stderr is unavailable".to_string()))?;
     let pending = Arc::new(Mutex::new(Vec::new()));
-    spawn_reader(stdout, "STDOUT", Arc::clone(&pending));
-    spawn_reader(stderr, "STDERR", Arc::clone(&pending));
-    let session = Arc::new(Session {
-        child: Mutex::new(child),
-        stdin: Mutex::new(stdin),
-        pending,
-        next_sequence: Arc::new(AtomicU64::new(1)),
-    });
+    #[cfg(windows)]
+    let (session, process_id) = {
+        let (conpty, output_file) = ConPtySession::spawn(
+            program,
+            arguments,
+            columns,
+            rows,
+            Some(&workspace_root),
+            SandboxProfile::RestrictedProcess,
+        )
+        .map_err(|error| TerminalError::Process(error.to_string()))?;
+        let pid = conpty.process_id();
+        spawn_reader(output_file, "STDOUT", Arc::clone(&pending));
+        (
+            Arc::new(Session {
+                conpty,
+                pending,
+                next_sequence: Arc::new(AtomicU64::new(1)),
+            }),
+            pid,
+        )
+    };
+    #[cfg(not(windows))]
+    let (session, process_id) = {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(program);
+        command.args(arguments);
+        command
+            .current_dir(&workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| TerminalError::Process(error.to_string()))?;
+        let pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| TerminalError::Process("shell stdin is unavailable".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TerminalError::Process("shell stdout is unavailable".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| TerminalError::Process("shell stderr is unavailable".to_string()))?;
+        spawn_reader(stdout, "STDOUT", Arc::clone(&pending));
+        spawn_reader(stderr, "STDERR", Arc::clone(&pending));
+        (
+            Arc::new(Session {
+                child: Mutex::new(child),
+                stdin: Mutex::new(stdin),
+                pending,
+                next_sequence: Arc::new(AtomicU64::new(1)),
+            }),
+            pid,
+        )
+    };
     manager
         .sessions
         .lock()
@@ -175,7 +245,18 @@ fn input(
         .and_then(Value::as_str)
         .ok_or_else(|| TerminalError::Invalid("the payload requires \"text\"".to_string()))?;
     let session = find(manager, session_id)?;
+    #[cfg(windows)]
     {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.extend_from_slice(b"\r\n");
+        session
+            .conpty
+            .write_input(&bytes)
+            .map_err(|error| TerminalError::Process(error.to_string()))?;
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
         let mut stdin = session.stdin.lock().expect("terminal stdin");
         stdin
             .write_all(text.as_bytes())
@@ -183,7 +264,7 @@ fn input(
             .and_then(|()| stdin.flush())
             .map_err(|error| TerminalError::Process(error.to_string()))?;
     }
-    manager_drain(ledger, &session_id, &session)?;
+    manager_drain(ledger, session_id, session.as_ref())?;
     Ok(json!({ "sessionId": session_id, "accepted": true }))
 }
 
@@ -225,14 +306,19 @@ fn resize(
     if record.state != "OPEN" {
         return Err(TerminalError::Closed(session_id.to_string()));
     }
-    if !manager
+    let session = manager
         .sessions
         .lock()
         .expect("terminal registry")
-        .contains_key(session_id)
-    {
-        return Err(TerminalError::NotFound(session_id.to_string()));
-    }
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| TerminalError::NotFound(session_id.to_string()))?;
+    #[cfg(windows)]
+    session
+        .conpty
+        .resize(columns, rows)
+        .map_err(|error| TerminalError::Process(error.to_string()))?;
+    let _ = &session;
     record.columns = columns;
     record.rows = rows;
     ledger.save_terminal_session(&record)?;
@@ -251,19 +337,16 @@ fn close(
         .expect("terminal registry")
         .remove(session_id)
         .ok_or_else(|| TerminalError::NotFound(session_id.to_string()))?;
-    let mut child = session.child.lock().expect("terminal child");
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        session.conpty.close_and_wait();
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    drop(child);
+    #[cfg(not(windows))]
+    {
+        let mut child = session.child.lock().expect("terminal child");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     manager_drain(ledger, session_id, &session)?;
     let mut record = ledger
         .terminal_session(session_id)?
@@ -274,15 +357,14 @@ fn close(
     if let Ok(project_id) = ledger
         .terminal_session(session_id)
         .map(|value| value.map(|session| session.project_id).unwrap_or_default())
+        && !project_id.is_empty()
     {
-        if !project_id.is_empty() {
-            ledger.record_event(
-                &project_id,
-                "terminal.closed",
-                None,
-                json!({ "sessionId": session_id }),
-            )?;
-        }
+        ledger.record_event(
+            &project_id,
+            "terminal.closed",
+            None,
+            json!({ "sessionId": session_id }),
+        )?;
     }
     Ok(json!({ "session": record }))
 }
@@ -316,20 +398,18 @@ fn manager_drain(
     Ok(())
 }
 
-fn spawn_reader<R: std::io::Read + Send + 'static>(
-    reader: R,
+fn spawn_reader<R: Read + Send + 'static>(
+    mut reader: R,
     stream: &'static str,
     pending: Arc<Mutex<Vec<(String, String)>>>,
 ) {
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(reader);
-        let mut buffer = String::new();
+        let mut buf = [0u8; 4096];
         loop {
-            buffer.clear();
-            match reader.read_line(&mut buffer) {
+            match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let text = buffer.trim_end_matches(['\r', '\n']).to_string();
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
                     if !text.is_empty() {
                         pending
                             .lock()

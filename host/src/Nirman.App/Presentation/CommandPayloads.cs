@@ -103,12 +103,16 @@ public static class CommandPayloads
     /// <param name="taskId">The task the validation is attributed to.</param>
     /// <param name="program">The executable to run.</param>
     /// <param name="arguments">The arguments, each passed as one entry.</param>
+    /// <param name="checkId">The declared check this run validates, when bound.</param>
+    /// <param name="validationPlanId">The declared plan the check belongs to, when bound.</param>
     /// <returns>The payload.</returns>
     public static JsonObject RunValidation(
         string workspaceRoot,
         string taskId,
         string program,
-        IReadOnlyList<string> arguments)
+        IReadOnlyList<string> arguments,
+        string? checkId = null,
+        string? validationPlanId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
@@ -121,13 +125,24 @@ public static class CommandPayloads
             args.Add(argument);
         }
 
-        return new JsonObject
+        var payload = new JsonObject
         {
             ["workspaceRoot"] = workspaceRoot,
             ["taskId"] = taskId,
             ["program"] = program,
             ["args"] = args,
         };
+        if (!string.IsNullOrWhiteSpace(checkId))
+        {
+            payload["checkId"] = checkId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(validationPlanId))
+        {
+            payload["validationPlanId"] = validationPlanId;
+        }
+
+        return payload;
     }
 
     /// <summary><c>artifact.build</c>: runs Gradle tasks for a task.</summary>
@@ -582,6 +597,66 @@ public static class CommandPayloads
         AddStringArray(payload, "evidenceRefs", request.EvidenceRefs);
         AddIfPresent(payload, "previewRevisionId", request.PreviewRevisionId);
         return payload;
+    }
+
+    /// <summary><c>terminal.open</c>: opens a managed shell session.</summary>
+    /// <param name="sessionId">The session identity the caller will address.</param>
+    /// <param name="shell">The shell profile: powershell, pwsh, or cmd.</param>
+    /// <param name="columns">The initial terminal width.</param>
+    /// <param name="rows">The initial terminal height.</param>
+    /// <returns>The payload.</returns>
+    public static JsonObject OpenTerminal(string sessionId, string shell = "powershell", uint columns = 120, uint rows = 30)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(shell);
+        return new JsonObject
+        {
+            ["sessionId"] = sessionId,
+            ["shell"] = shell,
+            ["columns"] = columns,
+            ["rows"] = rows,
+        };
+    }
+
+    /// <summary><c>terminal.input</c>: sends one line of input to a session.</summary>
+    /// <param name="sessionId">The open session identity.</param>
+    /// <param name="text">The input text, verbatim.</param>
+    /// <returns>The payload.</returns>
+    public static JsonObject WriteTerminal(string sessionId, string text)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentNullException.ThrowIfNull(text);
+        return new JsonObject { ["sessionId"] = sessionId, ["text"] = text };
+    }
+
+    /// <summary><c>terminal.output</c>: reads sequenced output after a sequence.</summary>
+    /// <param name="sessionId">The session identity.</param>
+    /// <param name="afterSequence">The highest sequence the caller has already applied.</param>
+    /// <returns>The payload.</returns>
+    public static JsonObject ReadTerminalOutput(string sessionId, ulong afterSequence = 0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        return new JsonObject { ["sessionId"] = sessionId, ["afterSequence"] = afterSequence };
+    }
+
+    /// <summary><c>terminal.resize</c>: changes a session's terminal geometry.</summary>
+    /// <param name="sessionId">The open session identity.</param>
+    /// <param name="columns">The new width.</param>
+    /// <param name="rows">The new height.</param>
+    /// <returns>The payload.</returns>
+    public static JsonObject ResizeTerminal(string sessionId, uint columns, uint rows)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        return new JsonObject { ["sessionId"] = sessionId, ["columns"] = columns, ["rows"] = rows };
+    }
+
+    /// <summary><c>terminal.close</c>: closes a session and terminates its process tree.</summary>
+    /// <param name="sessionId">The session identity.</param>
+    /// <returns>The payload.</returns>
+    public static JsonObject CloseTerminal(string sessionId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        return new JsonObject { ["sessionId"] = sessionId };
     }
 
     private static void AddStringArray(JsonObject payload, string name, IReadOnlyList<string>? values)

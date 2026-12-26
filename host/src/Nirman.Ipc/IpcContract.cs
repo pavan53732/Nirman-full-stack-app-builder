@@ -20,7 +20,7 @@ public static class IpcContract
     public const string SupervisorPipeName = "nirman-supervisor";
 
     /// <summary>
-    /// The thirty canonical command kinds of build spec §76.1, in registry
+    /// The thirty-five canonical command kinds of build spec §76.1, in registry
     /// order, projected from <see cref="CommandRegistry.All"/>. A command
     /// outside this list is rejected by the supervisor before a domain
     /// transaction begins.

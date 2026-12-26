@@ -31,7 +31,7 @@ mod redaction;
 // Startup rehydration and the idempotent execution tick (TA §7.1, §57.4).
 mod runtime;
 // Terminal sessions and sequenced output (BS §76.1, TA §57.7).
-mod terminal_commands;
+use nirman_supervisor::terminal_commands;
 // The bounded single-worker agent cycle behind `agent.loop.run`; it hosts a
 // real `NirmanWorker.exe` over a named pipe, so it is a Windows-only path.
 #[cfg(windows)]
@@ -3099,6 +3099,9 @@ fn map_error(envelope: &UICommandEnvelope, error: CommandError) -> UIErrorEnvelo
                     (UIErrorCode::InvalidTransition, false)
                 }
                 terminal_commands::TerminalError::Process(_) => (UIErrorCode::Unavailable, true),
+                terminal_commands::TerminalError::Denied(_) => {
+                    (UIErrorCode::PermissionDenied, false)
+                }
                 terminal_commands::TerminalError::Ledger(ledger) => ledger_ui_error(ledger),
             };
             (code, retryable, error.to_string())
@@ -3280,6 +3283,9 @@ fn ledger_ui_error(error: &LedgerError) -> (UIErrorCode, bool) {
         LedgerError::ConversationStaleDecision { .. }
         | LedgerError::ConversationRevisionConflict { .. }
         | LedgerError::StaleTaskRevision { .. } => (UIErrorCode::StaleProjection, false),
+        LedgerError::InvalidBuildGate(_) | LedgerError::InvalidValidationPlan(_) => {
+            (UIErrorCode::InvalidPayload, false)
+        }
         LedgerError::Sqlite(_) => (UIErrorCode::Internal, true),
     }
 }

@@ -9,7 +9,7 @@ namespace Nirman.App.Presentation;
 public sealed record CommandSurface(string Name, string Description, IReadOnlyList<string> CommandKinds);
 
 /// <summary>
-/// Groups the thirty canonical command kinds of build spec §76.1 into the
+/// Groups the thirty-five canonical command kinds of build spec §76.1 into the
 /// surfaces that send them. The groups are presentation only: they add no
 /// command kind, and every kind is assigned exactly once. A kind that is not in
 /// <see cref="IpcContract.CommandKinds"/> is never shown.
@@ -44,6 +44,11 @@ public static class CommandSurfaceCatalog
         "worker.reconcile", "worker.step",
     ];
 
+    private static readonly string[] TerminalKinds =
+    [
+        "terminal.open", "terminal.input", "terminal.output", "terminal.resize", "terminal.close",
+    ];
+
     /// <summary>The surfaces, in display order.</summary>
     public static IReadOnlyList<CommandSurface> Surfaces { get; } =
     [
@@ -54,6 +59,7 @@ public static class CommandSurfaceCatalog
         new("Provider and settings", "Test or use a provider and update its profile.", ProviderKinds),
         new("Android construction", "Create the Android contract, preflight the toolchain, and scaffold.", AndroidKinds),
         new("Worker coordination", "Claim, hand off, acknowledge, reconcile, and step workers.", WorkerKinds),
+        new("Terminal", "Open, write to, read from, resize, and close a managed terminal session.", TerminalKinds),
     ];
 
     /// <summary>The surface that serves one command kind, or null when none does.</summary>

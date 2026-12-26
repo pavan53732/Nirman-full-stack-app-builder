@@ -1978,6 +1978,8 @@ public sealed partial class WorkspacePage : Page
         }
 
         var arguments = ParseArguments(ArgsBox.Text);
+        var checkId = CheckIdBox.Text.Trim();
+        var planId = PlanIdBox.Text.Trim();
         ValidationSummaryText.Text = "Running…";
         ValidationStdoutText.Text = string.Empty;
         ValidationStderrText.Text = string.Empty;
@@ -1988,7 +1990,10 @@ public sealed partial class WorkspacePage : Page
                 async (session, token) =>
                 {
                     var result = await session.RunValidationAsync(
-                        _projectScope, _workspaceRoot, taskId, program, arguments, token);
+                        _projectScope, _workspaceRoot, taskId, program, arguments,
+                        checkId.Length == 0 ? null : checkId,
+                        planId.Length == 0 ? null : planId,
+                        token);
                     RenderValidation(result);
                 },
                 failure => ValidationSummaryText.Text = "Validation failed: " + failure);
@@ -2054,11 +2059,18 @@ public sealed partial class WorkspacePage : Page
             ? ", " + milliseconds.ToString(CultureInfo.InvariantCulture) + " ms"
             : string.Empty;
         var timedOut = result.TimedOut ? ", timed out" : string.Empty;
-        ValidationSummaryText.Text = $"Classification: {result.Classification} ({exit}{duration}{timedOut})";
+        var bound = result.CheckId is { } checkId
+            ? $", check {checkId}" + (result.ValidationPlanId is { } planId ? $" in plan {planId}" : string.Empty)
+            : string.Empty;
+        var reason = result.ValidationReason is { } validationReason
+            ? $", {validationReason}"
+            : string.Empty;
+        ValidationSummaryText.Text =
+            $"Classification: {result.Classification} ({exit}{duration}{timedOut}{bound}{reason})";
         ValidationStdoutText.Text = TruncateForDisplay(result.StandardOutput);
         ValidationStderrText.Text = TruncateForDisplay(result.StandardError);
         var passed = string.Equals(result.Classification, "PASSED", StringComparison.Ordinal);
-        AddLog(passed ? "INFO" : "WARNING", "validation", $"Validation {result.Classification} ({exit}{duration}{timedOut}).");
+        AddLog(passed ? "INFO" : "WARNING", "validation", $"Validation {result.Classification} ({exit}{duration}{timedOut}{bound}{reason}).");
         ShowStatus(
             $"Validation {result.Classification}.",
             passed ? InfoBarSeverity.Success : InfoBarSeverity.Warning,

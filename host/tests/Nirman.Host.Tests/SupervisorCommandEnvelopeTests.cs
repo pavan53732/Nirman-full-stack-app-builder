@@ -6,7 +6,7 @@ using Xunit;
 namespace Nirman.Host.Tests;
 
 /// <summary>
-/// The typed client transport: every one of the thirty canonical command kinds
+/// The typed client transport: every one of the thirty-five canonical command kinds
 /// builds an envelope that carries the full registry contract, an unavailable
 /// command is refused honestly instead of being sent, and each payload names the
 /// fields its handler reads.
@@ -23,7 +23,7 @@ public sealed class SupervisorCommandEnvelopeTests
     [Fact]
     public void Every_canonical_command_kind_builds_an_envelope_from_its_registry_entry()
     {
-        Assert.Equal(30, CommandRegistry.All.Count);
+        Assert.Equal(35, CommandRegistry.All.Count);
 
         foreach (var spec in CommandRegistry.All)
         {
@@ -190,7 +190,7 @@ public sealed class SupervisorCommandEnvelopeTests
     [Fact]
     public void Availability_names_exactly_the_served_and_unserved_kinds()
     {
-        Assert.Equal(30, CommandAvailabilityCatalog.All.Count);
+        Assert.Equal(35, CommandAvailabilityCatalog.All.Count);
         Assert.Equal(
             CommandRegistry.All.Select(spec => spec.Kind),
             CommandAvailabilityCatalog.All.Select(entry => entry.CommandKind));
@@ -209,7 +209,7 @@ public sealed class SupervisorCommandEnvelopeTests
             }
         }
 
-        Assert.Equal(30, CommandAvailabilityCatalog.ServedCount + CommandAvailabilityCatalog.UnavailableCount);
+        Assert.Equal(35, CommandAvailabilityCatalog.ServedCount + CommandAvailabilityCatalog.UnavailableCount);
         Assert.Equal(CommandAvailabilityCatalog.ServedCount, CommandAvailabilityCatalog.All.Count(e => e.IsServable));
     }
 
@@ -245,7 +245,7 @@ public sealed class SupervisorCommandEnvelopeTests
     {
         // crates/nirman-supervisor/src/orchestration.rs serves every kind except
         // the two the Rust registry-coverage test names as unavailable.
-        Assert.Equal(28, CommandAvailabilityCatalog.ServedCount);
+        Assert.Equal(33, CommandAvailabilityCatalog.ServedCount);
         Assert.Equal(2, CommandAvailabilityCatalog.UnavailableCount);
         Assert.Equal(
             new[] { "conversation.continue", "task.submit_instruction" },
@@ -263,6 +263,7 @@ public sealed class SupervisorCommandEnvelopeTests
         Assert.Equal("task scheduler", CommandAvailabilityCatalog.Resolve("worker.reconcile")!.Handler);
         Assert.Equal("worker runtime", CommandAvailabilityCatalog.Resolve("worker.step")!.Handler);
         Assert.Equal("android workflow", CommandAvailabilityCatalog.Resolve("android.synthesis.build")!.Handler);
+        Assert.Equal("terminal supervisor", CommandAvailabilityCatalog.Resolve("terminal.open")!.Handler);
     }
 
     [Fact]
