@@ -199,6 +199,12 @@ impl PreviewStage {
     /// The forward chain is the TA §73.4 diagram verbatim. The failure and
     /// recovery edges are the ones the specification states in prose:
     ///
+    /// - `REQUEST_AUTHORIZED` → `RECOVERING`/`INVALIDATED` — once the preview
+    ///   request is authorized the preview is bound to its emulator session, so
+    ///   device or emulator-session loss invalidates the candidate before the
+    ///   first observation (AGENTS.md §7 device-loss rule; TA §73.4, §73.7;
+    ///   build spec §69.8) and the preview waits for a valid new emulator
+    ///   session.
     /// - `BUILDING`/`BUILD_OBSERVED`/`INSTALLING`/`INSTALL_OBSERVED` →
     ///   `FAILED_CANDIDATE`/`RECOVERING` — a build, install, launch, or runtime
     ///   failure keeps the candidate failed or recovering while last-known-good
@@ -221,7 +227,7 @@ impl PreviewStage {
     pub const fn legal_successors(self) -> &'static [Self] {
         match self {
             Self::NotRequested => &[Self::RequestAuthorized],
-            Self::RequestAuthorized => &[Self::Building],
+            Self::RequestAuthorized => &[Self::Building, Self::Recovering, Self::Invalidated],
             Self::Building => &[Self::BuildObserved, Self::FailedCandidate, Self::Recovering],
             Self::BuildObserved => &[Self::Installing, Self::FailedCandidate, Self::Recovering],
             Self::Installing => &[

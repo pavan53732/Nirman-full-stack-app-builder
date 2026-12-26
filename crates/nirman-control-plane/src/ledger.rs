@@ -2955,6 +2955,11 @@ impl Ledger {
     }
 
     /// Persist one canonical `BuildGateRecord` (`nirman-schemas.md` §2.112, TA §84.2).
+    ///
+    /// Re-recording an existing `gate_id` refreshes the observation fields but
+    /// preserves an existing `invalidated_at`/`invalidation_reason`: a gate that
+    /// was invalidated by a dependency change stays invalidated, so a repeated
+    /// write can never clear invalidation history (TA §84.2).
     pub fn record_build_gate(
         &self,
         project_id: &str,
@@ -2987,9 +2992,7 @@ impl Ledger {
                command_or_operation_ref = excluded.command_or_operation_ref,
                evidence_ids = excluded.evidence_ids,
                result = excluded.result,
-               recorded_at = excluded.recorded_at,
-               invalidated_at = NULL,
-               invalidation_reason = NULL",
+               recorded_at = excluded.recorded_at",
             params![
                 gate.gate_id,
                 project_id,

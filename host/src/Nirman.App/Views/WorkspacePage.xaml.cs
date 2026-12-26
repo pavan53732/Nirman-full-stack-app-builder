@@ -1844,6 +1844,15 @@ public sealed partial class WorkspacePage : Page
                 break;
 
             default:
+                if (string.IsNullOrWhiteSpace(_workspaceRoot))
+                {
+                    ShowStatus(
+                        "Open a workspace before starting a preview: preview.start requires the authorized workspaceRoot.",
+                        InfoBarSeverity.Warning,
+                        open: true);
+                    return;
+                }
+
                 if (_previewStartRequest is not { } start)
                 {
                     ShowStatus(
@@ -1927,6 +1936,11 @@ public sealed partial class WorkspacePage : Page
             ("artifact id", Field("artifactId")),
             ("artifact fingerprint", Field("artifactFingerprint")),
             ("build identity", Field("buildIdentity")),
+            // `workspaceRoot` is a required PreviewRequest field (nirman-schemas.md
+            // §2.63): without an open workspace the request is incomplete, so the
+            // control stays unavailable with this reason instead of sending a
+            // payload the supervisor refuses.
+            ("workspace root", _workspaceRoot),
         };
         var missing = values
             .Where(entry => string.IsNullOrWhiteSpace(entry.Value))
@@ -1952,7 +1966,7 @@ public sealed partial class WorkspacePage : Page
             values[8].Value!,
             values[9].Value!))
         {
-            WorkspaceRoot = _workspaceRoot,
+            WorkspaceRoot = values[10].Value!,
         };
     }
 

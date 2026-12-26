@@ -1417,10 +1417,13 @@ pub fn invalidate_on_device_loss(
                 invalidated = coordinator.invalidate(reason).is_ok();
             }
             if !invalidated {
-                // REQUEST_AUTHORIZED has no edge to RECOVERING, STALE, or
-                // INVALIDATED. The device-bound gates are invalidated and the
-                // session keeps the stage it actually holds: no record claims
-                // an invalidation the state machine refused (BS §69.8).
+                // Every persisted stage reaches INVALIDATED for device loss:
+                // a bound preview invalidates directly (REQUEST_AUTHORIZED
+                // included, AGENTS.md §7) or after RECOVERING/STALE (TA §73.4).
+                // If the state machine still refuses, the device-bound gates
+                // are invalidated and the session keeps the stage it actually
+                // holds: no record claims an invalidation the state machine
+                // refused (BS §69.8).
                 ledger.invalidate_build_gates(project_id, task_id, None, reason)?;
                 return Err(CoordinationError::Conflict {
                     code: "PREVIEW_TRANSITION_REFUSED",
@@ -3927,11 +3930,11 @@ mod tests {
     }
 
     #[test]
-    fn device_loss_before_the_first_observation_is_refused_without_fabricated_invalidation() {
+    fn device_loss_before_the_first_observation_invalidates_the_bound_preview() {
         let (ledger, session) = fixture();
         start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
         let before = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
-        let error = invalidate_on_device_loss(
+        invalidate_on_device_loss(
             &ledger,
             PROJECT,
             TASK,
@@ -3939,24 +3942,28 @@ mod tests {
             "emulator lost before install",
             1_020,
         )
-        .expect_err("REQUEST_AUTHORIZED cannot reach INVALIDATED");
-        assert!(matches!(
-            error,
-            CoordinationError::Conflict {
-                code: "PREVIEW_TRANSITION_REFUSED",
-                ..
-            }
-        ));
+        .expect("device loss invalidates the bound preview (AGENTS.md §7, TA §73.4)");
         let session_after = preview_session(&ledger, PROJECT, TASK)
             .expect("session")
             .expect("exists");
-        assert_eq!(session_after.stage, "REQUEST_AUTHORIZED");
-        assert!(session_after.invalidated_reason.is_none());
-        let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(session_after.stage, "INVALIDATED");
         assert_eq!(
-            after, before,
-            "no sync evidence claims an invalidation the state machine refused"
+            session_after.invalidated_reason.as_deref(),
+            Some("emulator lost before install")
         );
+        let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(after.len(), before.len() + 1);
+        let invalidation = after.last().expect("invalidation evidence");
+        assert_eq!(invalidation.truth, "INVALIDATED");
+        for record in &before {
+            assert!(
+                invalidation
+                    .invalidated_evidence_ids
+                    .contains(&record.evidence_id),
+                "prior evidence {} is invalidated",
+                record.evidence_id
+            );
+        }
         assert!(
             live_managed_device_session(&ledger, PROJECT, None, 1_020)
                 .expect("query")
@@ -3966,8 +3973,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_failure_before_the_first_observation_keeps_its_device_error_and_fabricates_no_invalidation()
-     {
+    fn a_device_step_failure_keeps_its_device_error_and_invalidates_the_bound_preview() {
         for (step, expected_code, device_message) in [
             (
                 "acquire",
@@ -3975,6 +3981,16 @@ mod tests {
                 "emulator 5554 refused the acquisition",
             ),
             ("ready", "DEVICE_NOT_READY", "boot_completed never arrived"),
+            (
+                "install",
+                "DEVICE_INSTALL_FAILED",
+                "adb install returned INSTALL_FAILED_INSUFFICIENT_STORAGE",
+            ),
+            (
+                "launch",
+                "DEVICE_LAUNCH_FAILED",
+                "am start returned Error: Activity not started",
+            ),
         ] {
             let (ledger, session) = fixture();
             start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
@@ -4001,8 +4017,7 @@ mod tests {
             )
             .expect_err("the device step fails");
 
-            // D-01: the device failure keeps its own code and reason; the
-            // refused preview invalidation (PR-03) is reported beside it.
+            // D-01: the device failure keeps its own code and reason.
             assert!(
                 matches!(
                     &error,
@@ -4017,22 +4032,44 @@ mod tests {
                 message.contains(device_message),
                 "the device reason survives: {message}"
             );
-            assert!(
-                message.contains("preview invalidation refused")
-                    && message.contains("PREVIEW_TRANSITION_REFUSED"),
-                "the refusal is reported without masking the cause: {message}"
-            );
 
+            // G-01: the step failure loses the emulator session, so the bound
+            // preview invalidates from the stage it holds and the invalidation
+            // is recorded truthfully (AGENTS.md §7, TA §73.4).
             let session_after = preview_session(&ledger, PROJECT, TASK)
                 .expect("session")
                 .expect("exists");
-            assert_eq!(session_after.stage, "REQUEST_AUTHORIZED");
-            assert!(session_after.invalidated_reason.is_none());
-            let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
             assert_eq!(
-                after, before,
-                "step {step}: no sync evidence claims an invalidation the state machine refused"
+                session_after.stage, "INVALIDATED",
+                "step {step} invalidates the bound preview"
             );
+            let reason = session_after
+                .invalidated_reason
+                .as_deref()
+                .unwrap_or_else(|| panic!("step {step} records the invalidation reason"));
+            assert!(
+                reason.contains(device_message),
+                "step {step}: the invalidation reason keeps the device cause: {reason}"
+            );
+            let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+            assert!(
+                after.len() > before.len(),
+                "step {step}: the invalidation is recorded as sync evidence"
+            );
+            let invalidation = after.last().expect("invalidation evidence");
+            assert_eq!(
+                invalidation.truth, "INVALIDATED",
+                "step {step}: the last sync evidence record is the invalidation"
+            );
+            for record in &after[..after.len() - 1] {
+                assert!(
+                    invalidation
+                        .invalidated_evidence_ids
+                        .contains(&record.evidence_id),
+                    "step {step}: prior evidence {} is invalidated",
+                    record.evidence_id
+                );
+            }
             assert!(
                 live_managed_device_session(&ledger, PROJECT, None, 1_016)
                     .expect("query")

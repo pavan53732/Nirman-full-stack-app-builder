@@ -329,6 +329,14 @@ pub const CANONICAL_SCHEMAS: &[CanonicalSchema] = &[
         owner_section: "TA §73.3",
     },
     CanonicalSchema {
+        name: "PreviewSyncEvent",
+        owner_section: "BS §71.1",
+    },
+    CanonicalSchema {
+        name: "PreviewSyncEvidenceRecord",
+        owner_section: "BS §71.1",
+    },
+    CanonicalSchema {
         name: "Project",
         owner_section: "BS §11.1",
     },

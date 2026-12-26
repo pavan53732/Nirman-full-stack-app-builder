@@ -1032,7 +1032,7 @@ PreviewSyncEvidenceRecord
 - checkpointId
 - branchId
 - deviceId
-- runtimeSessionId
+- runtimeSessionId: string | null
 - artifactFingerprint
 - stateFingerprints
 - eventIds
@@ -1041,9 +1041,9 @@ PreviewSyncEvidenceRecord
 - validationRefs
 - invalidatedEvidenceIds
 - recoveryEventIds
-- promotionRecordRef
-- certificationDecisionRef
-- completionDecisionRef
+- promotionRecordRef: string | null
+- certificationDecisionRef: string | null
+- completionDecisionRef: string | null
 - truth
 - capturedAt
 ```

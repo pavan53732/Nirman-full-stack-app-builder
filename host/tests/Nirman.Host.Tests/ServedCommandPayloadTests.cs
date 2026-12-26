@@ -67,9 +67,12 @@ public sealed class ServedCommandPayloadTests
     }
 
     [Fact]
-    public void A_preview_start_payload_carries_the_twelve_required_identity_fields()
+    public void A_preview_start_payload_carries_the_twelve_required_identity_fields_and_the_workspace_root()
     {
-        var payload = CommandPayloads.StartPreview(new PreviewStartRequest(Identity));
+        var payload = CommandPayloads.StartPreview(new PreviewStartRequest(Identity)
+        {
+            WorkspaceRoot = "C:\\ws",
+        });
 
         AssertRequiredStrings(
             payload,
@@ -84,9 +87,20 @@ public sealed class ServedCommandPayloadTests
             "androidProfile",
             "artifactId",
             "artifactFingerprint",
-            "buildIdentity");
+            "buildIdentity",
+            "workspaceRoot");
         Assert.Equal("task-1", (string?)payload["taskId"]);
         Assert.Equal("build-5", (string?)payload["buildIdentity"]);
+        Assert.Equal("C:\\ws", (string?)payload["workspaceRoot"]);
+    }
+
+    [Fact]
+    public void A_preview_start_without_a_workspace_root_is_refused_locally()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            CommandPayloads.StartPreview(new PreviewStartRequest(Identity)));
+        Assert.Throws<ArgumentException>(() =>
+            CommandPayloads.StartPreview(new PreviewStartRequest(Identity) { WorkspaceRoot = "   " }));
     }
 
     [Fact]
@@ -267,7 +281,8 @@ public sealed class ServedCommandPayloadTests
         {
             ("decision.resolve", CommandPayloads.ResolveDecision(
                 new DecisionResolution("approval-1", "hash", 1, "APPROVE_ONCE"))),
-            ("preview.start", CommandPayloads.StartPreview(new PreviewStartRequest(Identity))),
+            ("preview.start", CommandPayloads.StartPreview(
+                new PreviewStartRequest(Identity) { WorkspaceRoot = "C:\\ws" })),
             ("preview.stop", CommandPayloads.StopPreview(new PreviewStopRequest("task-1"))),
             ("preview.promote", CommandPayloads.PromotePreview(
                 new PreviewPromotionRequest("task-1", "preview-7", new PromotionEvidenceProfile()))),
