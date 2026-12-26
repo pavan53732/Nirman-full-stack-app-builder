@@ -92,6 +92,9 @@ fn document_schemas() -> Vec<DocumentSchema> {
 fn block_fields(name: &str) -> Vec<String> {
     let text = fs::read_to_string(schemas_document_path())
         .unwrap_or_else(|error| panic!("nirman-schemas.md is readable: {error}"));
+    // A Windows checkout with `core.autocrlf=true` and no `.gitattributes`
+    // rule delivers CRLF bytes; the opening fence is always written `\n`.
+    let text = text.replace("\r\n", "\n");
     let opening = format!("```text\n{name}\n");
     let start = text
         .find(&opening)
