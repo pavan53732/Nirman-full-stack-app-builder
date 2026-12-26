@@ -64,6 +64,9 @@ pub const PREVIEW_OBSERVATION_EVENT: &str = "event.preview_observation";
 pub const DEVICE_SESSION_STARTED_EVENT: &str = "device.session_started";
 /// The event the device authority commits when that session ends.
 pub const DEVICE_SESSION_ENDED_EVENT: &str = "device.session_ended";
+/// The event one displayed preview stage commits its sync evidence in
+/// (`PreviewSyncEvidenceRecord`, BS §71.4).
+pub const PREVIEW_SYNC_EVIDENCE_EVENT: &str = "event.preview_sync_evidence";
 
 /// A durable managed-emulator session (the `DeviceSession` of TA §73.12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +379,9 @@ pub struct StoredPreviewRequest {
     pub project_revision_id: String,
     /// `checkpointId`.
     pub checkpoint_id: String,
+    /// The branch the previewed revision belongs to.
+    #[serde(default)]
+    pub branch_id: String,
     /// `buildIdentity`.
     pub build_identity: String,
     /// `buildVariant`.
@@ -645,6 +651,18 @@ pub fn start_at(
     let artifact_id = text(payload, "artifactId")?.to_owned();
     let artifact_fingerprint = text(payload, "artifactFingerprint")?.to_owned();
     let build_identity = text(payload, "buildIdentity")?.to_owned();
+    // The previewed artifact is built inside and served from an authorized
+    // workspace. A missing workspace is refused rather than substituted with a
+    // temporary directory the workspace authority never approved (BS §71.0).
+    let workspace_root = text(payload, "workspaceRoot")?.to_owned();
+    if workspace_root.trim().is_empty() {
+        return Err(CoordinationError::Conflict {
+            code: "WORKSPACE_REQUIRED",
+            message: format!(
+                "preview.start for task '{task_id}' requires the authorized workspaceRoot"
+            ),
+        });
+    }
 
     if let Some(existing) = preview_session(ledger, project_id, &task_id)?
         && !restartable(existing.pipeline_stage())
@@ -686,6 +704,11 @@ pub fn start_at(
         task_id: task_id.clone(),
         project_revision_id,
         checkpoint_id,
+        // An absent branchId stays absent (empty): the request names no branch,
+        // so no default branch is asserted on its behalf (BS §71.1).
+        branch_id: optional_text(payload, "branchId")
+            .unwrap_or_default()
+            .to_owned(),
         build_identity,
         build_variant: optional_text(payload, "buildVariant")
             .unwrap_or("debug")
@@ -710,9 +733,7 @@ pub fn start_at(
         selected_ui_framework: optional_text(payload, "selectedUiFramework")
             .unwrap_or("COMPOSE")
             .to_owned(),
-        workspace_root: optional_text(payload, "workspaceRoot")
-            .unwrap_or("")
-            .to_owned(),
+        workspace_root: workspace_root.clone(),
         changed_paths: text_list(payload, "changedPaths"),
         required_evidence_kinds: text_list(payload, "requiredEvidenceKinds"),
         policy_decision_id: optional_text(payload, "policyDecisionId")
@@ -746,12 +767,21 @@ pub fn start_at(
         invalidated_reason: None,
         updated_at: now,
     };
-    commit(
+    let start_sequence = commit(
         ledger,
         &record,
         PREVIEW_START_EVENT,
         coordinator.execution_truth(),
         now,
+    )?;
+    record_sync_evidence(
+        ledger,
+        &record,
+        coordinator.execution_truth(),
+        start_sequence,
+        now,
+        Vec::new(),
+        Vec::new(),
     )?;
 
     if let (Some(apk_path), Some(package_id), Some(activity), Some(adb_path)) = (
@@ -760,9 +790,7 @@ pub fn start_at(
         optional_text(payload, "activity"),
         optional_text(payload, "adbPath"),
     ) {
-        let workspace_dir = optional_text(payload, "workspaceRoot")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let workspace_dir = std::path::PathBuf::from(&workspace_root);
         let adapter_record = nirman_android::device::AndroidDeviceAdapterRecord::emulator(
             "nirman-emulator-adapter",
             "1.0.0",
@@ -982,6 +1010,15 @@ pub fn promote_at(
             if let Some(good) = record.last_known_good.as_mut() {
                 good.recorded_event_sequence = sequence;
             }
+            record_sync_evidence(
+                ledger,
+                &record,
+                coordinator.execution_truth(),
+                sequence,
+                now,
+                Vec::new(),
+                Vec::new(),
+            )?;
             Ok(json!({
                 "preview": record.view(coordinator.execution_truth()),
                 "decision": {
@@ -1090,52 +1127,47 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
 
     if let Err(error) = adapter.acquire(descriptor) {
         let reason = format!("device acquisition failed: {error}");
-        let _ = invalidate_on_device_loss(
+        return Err(device_step_failure(
             ledger,
             project_id,
             task_id,
             &current.emulator_session_id,
-            &reason,
+            "DEVICE_ACQUISITION_FAILED",
+            reason,
             now,
-        );
-        return Err(CoordinationError::Capability {
-            code: "DEVICE_ACQUISITION_FAILED",
-            message: reason,
-        });
+        ));
     }
     if let Err(error) = adapter.wait_ready(30_000) {
         let reason = format!("device did not become ready: {error}");
-        let _ = invalidate_on_device_loss(
+        return Err(device_step_failure(
             ledger,
             project_id,
             task_id,
             &current.emulator_session_id,
-            &reason,
+            "DEVICE_NOT_READY",
+            reason,
             now,
-        );
-        return Err(CoordinationError::Capability {
-            code: "DEVICE_NOT_READY",
-            message: reason,
-        });
+        ));
     }
 
-    let install = adapter.install(apk_path).map_err(|error| {
-        let reason = format!("apk install failed: {error}");
-        let _ = invalidate_on_device_loss(
-            ledger,
-            project_id,
-            task_id,
-            &current.emulator_session_id,
-            &reason,
-            now,
-        );
-        CoordinationError::Capability {
-            code: "DEVICE_INSTALL_FAILED",
-            message: reason,
+    let install = match adapter.install(apk_path) {
+        Ok(install) => install,
+        Err(error) => {
+            let reason = format!("apk install failed: {error}");
+            return Err(device_step_failure(
+                ledger,
+                project_id,
+                task_id,
+                &current.emulator_session_id,
+                "DEVICE_INSTALL_FAILED",
+                reason,
+                now,
+            ));
         }
-    })?;
+    };
     let install_obs = adapter.observation().clone();
-    let install_evidence_id = format!("evidence-install-{task_id}-{now}");
+    let install_mint = ledger.projection_revision(project_id)?;
+    let install_evidence_id = format!("evidence-install-{task_id}-{install_mint}");
     let mut install_evidence = EvidenceRecord::from_observation(
         EvidenceId::new(install_evidence_id.clone()),
         TaskId::new(task_id),
@@ -1172,11 +1204,12 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
         code: "EVIDENCE_RECORD_FAILED",
         message: error.to_string(),
     })?;
-    let _ = ledger.record_build_gate(
+    let install_gate_mint = ledger.projection_revision(project_id)?;
+    ledger.record_build_gate(
         project_id,
         task_id,
         &BuildGateRecord {
-            gate_id: format!("gate-install-{task_id}-{now}"),
+            gate_id: format!("gate-install-{task_id}-{install_gate_mint}"),
             stage: GateStage::Install,
             platform: "android".to_owned(),
             environment_id: current.device_id.clone(),
@@ -1190,7 +1223,7 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
             },
             recorded_at: install.install_timestamp.max(1),
         },
-    );
+    )?;
 
     if current.pipeline_stage() == Some(PreviewStage::RequestAuthorized) {
         record_device_observation(
@@ -1201,36 +1234,38 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
             now,
         )?;
     }
+    let launch_mint = ledger.projection_revision(project_id)?;
     let after_install = record_device_observation(
         ledger,
         project_id,
         task_id,
         &DeviceObservation::InstallObserved {
-            launch_session_id: format!("launch-{task_id}-{now}"),
-            external_effect_id: format!("effect-install-{task_id}-{now}"),
+            launch_session_id: format!("launch-{task_id}-{launch_mint}"),
+            external_effect_id: format!("effect-install-{task_id}-{launch_mint}"),
             runtime_observation_id: install_obs.runtime_session_id,
             device_state_fingerprint: install_obs.application_state_fingerprint,
         },
         now,
     )?;
 
-    let launch = adapter.launch(package_id, activity).map_err(|error| {
-        let reason = format!("app launch failed: {error}");
-        let _ = invalidate_on_device_loss(
-            ledger,
-            project_id,
-            task_id,
-            &after_install.emulator_session_id,
-            &reason,
-            now,
-        );
-        CoordinationError::Capability {
-            code: "DEVICE_LAUNCH_FAILED",
-            message: reason,
+    let launch = match adapter.launch(package_id, activity) {
+        Ok(launch) => launch,
+        Err(error) => {
+            let reason = format!("app launch failed: {error}");
+            return Err(device_step_failure(
+                ledger,
+                project_id,
+                task_id,
+                &after_install.emulator_session_id,
+                "DEVICE_LAUNCH_FAILED",
+                reason,
+                now,
+            ));
         }
-    })?;
+    };
     let launch_obs = adapter.observation().clone();
-    let launch_evidence_id = format!("evidence-launch-{task_id}-{now}");
+    let launch_mint = ledger.projection_revision(project_id)?;
+    let launch_evidence_id = format!("evidence-launch-{task_id}-{launch_mint}");
     let mut launch_evidence = EvidenceRecord::from_observation(
         EvidenceId::new(launch_evidence_id.clone()),
         TaskId::new(task_id),
@@ -1267,11 +1302,12 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
         code: "EVIDENCE_RECORD_FAILED",
         message: error.to_string(),
     })?;
-    let _ = ledger.record_build_gate(
+    let launch_gate_mint = ledger.projection_revision(project_id)?;
+    ledger.record_build_gate(
         project_id,
         task_id,
         &BuildGateRecord {
-            gate_id: format!("gate-launch-{task_id}-{now}"),
+            gate_id: format!("gate-launch-{task_id}-{launch_gate_mint}"),
             stage: GateStage::Launch,
             platform: "android".to_owned(),
             environment_id: after_install.device_id.clone(),
@@ -1285,7 +1321,7 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
             },
             recorded_at: launch.launch_timestamp.max(1),
         },
-    );
+    )?;
 
     record_device_observation(
         ledger,
@@ -1298,6 +1334,61 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
         },
         now,
     )
+}
+
+/// The safe text of a coordination error, `CODE: message`.
+fn coordination_message(error: &CoordinationError) -> String {
+    match error {
+        CoordinationError::Invalid { code, message }
+        | CoordinationError::Conflict { code, message }
+        | CoordinationError::Capability { code, message } => format!("{code}: {message}"),
+        CoordinationError::Ledger(error) => error.to_string(),
+    }
+}
+
+/// Return the error for a failed device step after recording the device loss.
+///
+/// The device failure stays the returned error: its `DEVICE_*` code and the
+/// device's own reason survive even when the preview state machine has no edge
+/// to `INVALIDATED` from the stage the session still holds (PR-03 keeps the
+/// committed truth honest; this keeps the cause of the loss visible). The
+/// invalidation outcome is appended to the message rather than replacing the
+/// device failure.
+fn device_step_failure(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+    emulator_session_id: &str,
+    code: &'static str,
+    reason: String,
+    now: u64,
+) -> CoordinationError {
+    match invalidate_on_device_loss(
+        ledger,
+        project_id,
+        task_id,
+        emulator_session_id,
+        &reason,
+        now,
+    ) {
+        Ok(()) => CoordinationError::Capability {
+            code,
+            message: reason,
+        },
+        Err(refusal) => {
+            let outcome = match &refusal {
+                CoordinationError::Conflict {
+                    code: "PREVIEW_TRANSITION_REFUSED",
+                    ..
+                } => "preview invalidation refused",
+                _ => "preview invalidation failed",
+            };
+            CoordinationError::Capability {
+                code,
+                message: format!("{reason}; {outcome}: {}", coordination_message(&refusal)),
+            }
+        }
+    }
 }
 
 /// End a lost managed emulator session, mark any preview bound to it stale, and
@@ -1317,9 +1408,27 @@ pub fn invalidate_on_device_loss(
     {
         let mut coordinator = restore(&record)?;
         if coordinator.invalidate(reason).is_err() {
-            let _ = coordinator.advance(PreviewStage::Recovering);
-            if coordinator.invalidate(reason).is_err() {
-                let _ = coordinator.advance(PreviewStage::Stale);
+            // A stage without a direct edge to INVALIDATED recovers (or goes
+            // stale) first. The record is persisted only when the coordinator
+            // actually reached INVALIDATED.
+            let mut invalidated = coordinator.advance(PreviewStage::Recovering).is_ok()
+                && coordinator.invalidate(reason).is_ok();
+            if !invalidated && coordinator.advance(PreviewStage::Stale).is_ok() {
+                invalidated = coordinator.invalidate(reason).is_ok();
+            }
+            if !invalidated {
+                // REQUEST_AUTHORIZED has no edge to RECOVERING, STALE, or
+                // INVALIDATED. The device-bound gates are invalidated and the
+                // session keeps the stage it actually holds: no record claims
+                // an invalidation the state machine refused (BS §69.8).
+                ledger.invalidate_build_gates(project_id, task_id, None, reason)?;
+                return Err(CoordinationError::Conflict {
+                    code: "PREVIEW_TRANSITION_REFUSED",
+                    message: format!(
+                        "preview '{}' at {} cannot reach INVALIDATED for device loss",
+                        record.preview_revision_id, record.stage
+                    ),
+                });
             }
         }
         record.stage = stage_token(coordinator.stage()).to_owned();
@@ -1327,12 +1436,24 @@ pub fn invalidate_on_device_loss(
         record.cursor = coordinator.reconnect_cursor();
         record.invalidated_reason = Some(reason.to_owned());
         record.updated_at = now;
-        commit(
+        // The coordinator reached INVALIDATED above, so the committed event and
+        // the sync evidence record both carry the truth the state machine holds.
+        let truth = PreviewLabel::Invalidated;
+        let sequence = commit(ledger, &record, PREVIEW_OBSERVATION_EVENT, truth, now)?;
+        let mut invalidated = evidence_ids_for_task(ledger, project_id, task_id)?;
+        invalidated.extend(
+            preview_sync_evidence_records(ledger, project_id, task_id)?
+                .into_iter()
+                .map(|evidence| evidence.evidence_id),
+        );
+        record_sync_evidence(
             ledger,
             &record,
-            PREVIEW_OBSERVATION_EVENT,
-            coordinator.execution_truth(),
+            truth,
+            sequence,
             now,
+            invalidated,
+            Vec::new(),
         )?;
     }
     ledger.invalidate_build_gates(project_id, task_id, None, reason)?;
@@ -1522,12 +1643,21 @@ pub fn record_device_observation(
     record.authority_state = coordinator.authority_state().map(state_token);
     record.cursor = coordinator.reconnect_cursor();
     record.updated_at = now;
-    commit(
+    let sequence = commit(
         ledger,
         &record,
         PREVIEW_OBSERVATION_EVENT,
         coordinator.execution_truth(),
         now,
+    )?;
+    record_sync_evidence(
+        ledger,
+        &record,
+        coordinator.execution_truth(),
+        sequence,
+        now,
+        Vec::new(),
+        Vec::new(),
     )?;
     Ok(record)
 }
@@ -1558,6 +1688,270 @@ fn commit(
         Some(&record.task_id),
         payload,
     )?)
+}
+
+/// Durable evidence for one displayed preview stage
+/// (`PreviewSyncEvidenceRecord`, `nirman-schemas.md` §1.40; BS §71.1, §71.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreviewSyncEvidenceRecord {
+    /// `evidenceId`.
+    pub evidence_id: String,
+    /// `projectId`.
+    pub project_id: String,
+    /// `taskId`.
+    pub task_id: String,
+    /// `eventSequenceStart`: first durable event this evidence covers.
+    pub event_sequence_start: u64,
+    /// `eventSequenceEnd`: the displayed stage's event sequence.
+    pub event_sequence_end: u64,
+    /// `projectionRevision` at capture.
+    pub projection_revision: u64,
+    /// `previewRevisionId`.
+    pub preview_revision_id: String,
+    /// `projectRevisionId`.
+    pub project_revision_id: String,
+    /// `checkpointId`.
+    pub checkpoint_id: String,
+    /// `branchId` the preview request named; empty when the request named none.
+    pub branch_id: String,
+    /// `deviceId`.
+    pub device_id: String,
+    /// `runtimeSessionId` the launch/runtime observation bound; `null` until a
+    /// runtime observation exists (the field is always present so the persisted
+    /// record keeps the canonical §1.40 field set).
+    pub runtime_session_id: Option<String>,
+    /// `artifactFingerprint`.
+    pub artifact_fingerprint: String,
+    /// `stateFingerprints` the observation captured.
+    pub state_fingerprints: Vec<String>,
+    /// `eventIds` covered by this evidence, each `event-{sequence}` (see
+    /// [`event_ref`]).
+    pub event_ids: Vec<String>,
+    /// `observationRefs` (runtime observations and launch identities).
+    pub observation_refs: Vec<String>,
+    /// `evidenceRefs` (`EvidenceRecord` ids recorded inside this record's
+    /// covered sequence window).
+    pub evidence_refs: Vec<String>,
+    /// `validationRefs` (gate ids for this revision whose evidence was produced
+    /// inside this record's covered sequence window).
+    pub validation_refs: Vec<String>,
+    /// `invalidatedEvidenceIds` this record invalidates.
+    pub invalidated_evidence_ids: Vec<String>,
+    /// `recoveryEventIds` that led to this record.
+    pub recovery_event_ids: Vec<String>,
+    /// `promotionRecordRef`, once a promotion admitted the revision: the
+    /// promotion event named as `event-{sequence}` (see [`event_ref`]).
+    pub promotion_record_ref: Option<String>,
+    /// `certificationDecisionRef` (absent rather than invented).
+    pub certification_decision_ref: Option<String>,
+    /// `completionDecisionRef` (absent rather than invented).
+    pub completion_decision_ref: Option<String>,
+    /// `truth` token at capture (BS §69.3).
+    pub truth: String,
+    /// `capturedAt`, epoch seconds.
+    pub captured_at: u64,
+}
+
+/// Every preview-sync evidence record a project recorded for `task_id`, in
+/// commit order: a deterministic replay of the append-only ledger.
+pub(crate) fn preview_sync_evidence_records(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+) -> Result<Vec<PreviewSyncEvidenceRecord>, LedgerError> {
+    let mut records = Vec::new();
+    for event in ledger.events_after(project_id, 0)? {
+        if event.event_type != PREVIEW_SYNC_EVIDENCE_EVENT {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_value::<PreviewSyncEvidenceRecord>(event.payload)
+            && record.project_id == project_id
+            && record.task_id == task_id
+        {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+/// The `EvidenceRecord` ids the project recorded for `task_id` so far.
+fn evidence_ids_for_task(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+) -> Result<Vec<String>, LedgerError> {
+    let mut ids = Vec::new();
+    for event in ledger.events_after(project_id, 0)? {
+        if event.event_type == crate::evidence_projection::EVIDENCE_RECORDED_EVENT
+            && event.task_id.as_deref() == Some(task_id)
+            && let Some(id) = event.payload.get("evidenceId").and_then(Value::as_str)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+/// The reference this module writes for a durable ledger event: the event's
+/// per-project sequence in the append-only log, resolvable by reading the
+/// project's events and selecting `sequence`.
+///
+/// `eventIds`, `recoveryEventIds`, and `promotionRecordRef` (the
+/// `event.preview_promote` event) all use this one `event-{sequence}` form, so
+/// one resolver resolves every event reference a sync evidence record carries.
+fn event_ref(sequence: u64) -> String {
+    format!("event-{sequence}")
+}
+
+/// The durable `evidenceId` of one `PreviewSyncEvidenceRecord`:
+/// `preview-sync-evidence-{taskId}-{eventSequenceEnd}`. It is resolvable as the
+/// `event.preview_sync_evidence` event whose payload carries that record.
+fn sync_evidence_id(task_id: &str, event_sequence_end: u64) -> String {
+    format!("preview-sync-evidence-{task_id}-{event_sequence_end}")
+}
+
+/// Persist one `PreviewSyncEvidenceRecord` for a displayed completed stage.
+///
+/// The record is derived only from durable records: the committed session,
+/// the ledger event sequence, the bound launch/observation, the evidence ids
+/// recorded inside the record's covered sequence window, and the build gates
+/// for the same project revision whose evidence was produced in that window.
+fn record_sync_evidence(
+    ledger: &Ledger,
+    record: &PreviewSessionRecord,
+    truth: PreviewLabel,
+    event_sequence_end: u64,
+    now: u64,
+    invalidated_evidence_ids: Vec<String>,
+    recovery_event_ids: Vec<String>,
+) -> Result<PreviewSyncEvidenceRecord, CoordinationError> {
+    let events = ledger.events_after(&record.project_id, 0)?;
+    let task_event_seqs: Vec<u64> = events
+        .iter()
+        .filter(|event| {
+            event.task_id.as_deref() == Some(record.task_id.as_str())
+                && matches!(
+                    event.event_type.as_str(),
+                    PREVIEW_START_EVENT
+                        | PREVIEW_STOP_EVENT
+                        | PREVIEW_PROMOTE_EVENT
+                        | PREVIEW_OBSERVATION_EVENT
+                )
+        })
+        .map(|event| event.sequence)
+        .collect();
+    let prior = preview_sync_evidence_records(ledger, &record.project_id, &record.task_id)?;
+    let event_sequence_start = prior
+        .last()
+        .map(|evidence| evidence.event_sequence_end.saturating_add(1))
+        .or_else(|| task_event_seqs.first().copied())
+        .unwrap_or(event_sequence_end)
+        .min(event_sequence_end);
+    let event_ids = task_event_seqs
+        .iter()
+        .filter(|seq| **seq >= event_sequence_start && **seq <= event_sequence_end)
+        .map(|seq| event_ref(*seq))
+        .collect();
+    let state_fingerprints = record
+        .launch
+        .as_ref()
+        .map(|launch| {
+            [
+                launch.binding.device_state_fingerprint.clone(),
+                launch.binding.application_state_fingerprint.clone(),
+            ]
+            .into_iter()
+            .filter(|fingerprint| !fingerprint.is_empty())
+            .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut observation_refs: Vec<String> = Vec::new();
+    if let Some(launch) = &record.launch {
+        observation_refs.push(launch.launch_session_id.clone());
+        if let Some(runtime_observation_id) = &launch.runtime_observation_id {
+            observation_refs.push(runtime_observation_id.clone());
+        }
+    }
+    // Only a runtime observation binds `runtimeSessionId`; before one exists
+    // the field is absent rather than reusing the emulator session identity.
+    let runtime_session_id = record
+        .launch
+        .as_ref()
+        .and_then(|launch| launch.runtime_observation_id.clone());
+    let evidence_refs: Vec<String> = events
+        .iter()
+        .filter(|event| {
+            event.event_type == crate::evidence_projection::EVIDENCE_RECORDED_EVENT
+                && event.task_id.as_deref() == Some(record.task_id.as_str())
+                && event.sequence >= event_sequence_start
+                && event.sequence <= event_sequence_end
+        })
+        .filter_map(|event| {
+            event
+                .payload
+                .get("evidenceId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let validation_refs: Vec<String> = ledger
+        .list_build_gates(
+            &record.project_id,
+            &record.task_id,
+            Some(&record.request.project_revision_id),
+        )?
+        .into_iter()
+        .filter(|gate| {
+            gate.evidence_ids.iter().any(|gate_evidence| {
+                evidence_refs
+                    .iter()
+                    .any(|evidence| evidence == gate_evidence.as_str())
+            })
+        })
+        .map(|gate| gate.gate_id)
+        .collect();
+    let evidence = PreviewSyncEvidenceRecord {
+        evidence_id: sync_evidence_id(&record.task_id, event_sequence_end),
+        project_id: record.project_id.clone(),
+        task_id: record.task_id.clone(),
+        event_sequence_start,
+        event_sequence_end,
+        projection_revision: ledger.projection_revision(&record.project_id)?,
+        preview_revision_id: record.preview_revision_id.clone(),
+        project_revision_id: record.request.project_revision_id.clone(),
+        checkpoint_id: record.request.checkpoint_id.clone(),
+        branch_id: record.request.branch_id.clone(),
+        device_id: record.device_id.clone(),
+        runtime_session_id,
+        artifact_fingerprint: record.artifact_fingerprint.clone(),
+        state_fingerprints,
+        event_ids,
+        observation_refs,
+        evidence_refs,
+        validation_refs,
+        invalidated_evidence_ids,
+        recovery_event_ids,
+        promotion_record_ref: record
+            .last_known_good
+            .as_ref()
+            .map(|good| event_ref(good.recorded_event_sequence)),
+        certification_decision_ref: None,
+        completion_decision_ref: None,
+        truth: truth_token(truth).to_owned(),
+        captured_at: now,
+    };
+    let payload = serde_json::to_value(&evidence).map_err(|error| CoordinationError::Conflict {
+        code: "PREVIEW_SYNC_EVIDENCE_ENCODE_FAILED",
+        message: error.to_string(),
+    })?;
+    ledger.record_event(
+        &record.project_id,
+        PREVIEW_SYNC_EVIDENCE_EVENT,
+        Some(&record.task_id),
+        payload,
+    )?;
+    Ok(evidence)
 }
 
 /// The canonical token of a preview truth label (build spec §69.3).
@@ -1847,6 +2241,7 @@ mod tests {
             "artifactId": "artifact-1",
             "artifactFingerprint": "fingerprint-1",
             "buildIdentity": "build-1",
+            "workspaceRoot": "/workspace/project-a",
         })
     }
 
@@ -2448,6 +2843,8 @@ mod tests {
     struct FakeDeviceAdapter {
         record: nirman_android::device::AndroidDeviceAdapterRecord,
         obs: nirman_android::device::DeviceOperationObservation,
+        /// The step that fails and the device's own failure text, when set.
+        failure: Option<(&'static str, &'static str)>,
     }
 
     impl FakeDeviceAdapter {
@@ -2469,6 +2866,33 @@ mod tests {
                     failure_classification: String::new(),
                     invalidation_dependencies: Vec::new(),
                 },
+                failure: None,
+            }
+        }
+
+        /// A test double whose `step` ("acquire", "ready", "install", or
+        /// "launch") fails with the device adapter's own error text.
+        fn failing_at(step: &'static str, message: &'static str) -> Self {
+            Self {
+                failure: Some((step, message)),
+                ..Self::new()
+            }
+        }
+
+        fn fails_at(&self, step: &str) -> Option<nirman_android::device::DeviceAdapterError> {
+            match self.failure {
+                Some((failed_step, message)) if failed_step == step => {
+                    let kind = match step {
+                        "acquire" => nirman_android::device::DeviceAdapterErrorKind::Acquisition,
+                        "ready" => nirman_android::device::DeviceAdapterErrorKind::Unavailable,
+                        "install" => nirman_android::device::DeviceAdapterErrorKind::Install,
+                        _ => nirman_android::device::DeviceAdapterErrorKind::Launch,
+                    };
+                    Some(nirman_android::device::DeviceAdapterError::new(
+                        kind, message,
+                    ))
+                }
+                _ => None,
             }
         }
     }
@@ -2495,6 +2919,9 @@ mod tests {
             nirman_android::device::DeviceAcquisitionResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("acquire") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceAcquisitionResult {
                 observation: self.obs.clone(),
                 device_id: descriptor.device_id,
@@ -2528,6 +2955,9 @@ mod tests {
             nirman_android::device::DeviceReadyResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("ready") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceReadyResult {
                 observation: self.obs.clone(),
                 ready: true,
@@ -2542,6 +2972,9 @@ mod tests {
             nirman_android::device::DeviceInstallResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("install") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceInstallResult {
                 observation: self.obs.clone(),
                 installed: true,
@@ -2566,6 +2999,9 @@ mod tests {
             nirman_android::device::DeviceLaunchResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("launch") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceLaunchResult {
                 observation: self.obs.clone(),
                 launched: true,
@@ -2860,5 +3296,782 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn start_requires_an_authorized_workspace_root() {
+        let (ledger, _session) = fixture();
+        let mut missing = start_payload("preview-rev-1");
+        missing
+            .as_object_mut()
+            .expect("object")
+            .remove("workspaceRoot");
+        let error = start_at(&ledger, PROJECT, &missing, 1_010).expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Invalid { .. } | CoordinationError::Conflict { .. }
+        ));
+        let mut blank = start_payload("preview-rev-1");
+        blank["workspaceRoot"] = json!("  ");
+        let error = start_at(&ledger, PROJECT, &blank, 1_010).expect_err("refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Invalid { .. } | CoordinationError::Conflict { .. }
+        ));
+        assert!(
+            preview_session(&ledger, PROJECT, TASK)
+                .expect("session")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn duplicate_and_out_of_order_observations_are_refused_without_corrupting_the_session() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::BuildObserved,
+            1_011,
+        )
+        .expect("build observed");
+        let after_build = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+
+        // A duplicate delivery of the same event is a typed refusal, never a
+        // second transition.
+        let duplicate = record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::BuildObserved,
+            1_012,
+        )
+        .expect_err("duplicate refused");
+        assert!(matches!(
+            duplicate,
+            CoordinationError::Conflict {
+                code: "PREVIEW_TRANSITION_REFUSED",
+                ..
+            }
+        ));
+
+        // Out-of-order delivery: a running observation before the install is
+        // refused, and the recorded session continues from the same state.
+        let early = record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::RunningObserved {
+                application_process_id: "process-1".to_owned(),
+                runtime_observation_id: "runtime-observation-1".to_owned(),
+                application_state_fingerprint: "app-state-1".to_owned(),
+            },
+            1_013,
+        )
+        .expect_err("out-of-order refused");
+        assert!(matches!(early, CoordinationError::Conflict { .. }));
+        let unchanged = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(unchanged.stage, after_build.stage);
+        assert_eq!(unchanged.cursor, after_build.cursor);
+
+        record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::InstallObserved {
+                launch_session_id: "launch-1".to_owned(),
+                external_effect_id: "effect-1".to_owned(),
+                runtime_observation_id: "runtime-observation-1".to_owned(),
+                device_state_fingerprint: "device-state-1".to_owned(),
+            },
+            1_014,
+        )
+        .expect("install observed");
+        // A conflicting duplicate at the same stage is refused and keeps the
+        // first launch identity.
+        let conflicting = record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::InstallObserved {
+                launch_session_id: "launch-2".to_owned(),
+                external_effect_id: "effect-2".to_owned(),
+                runtime_observation_id: "runtime-observation-2".to_owned(),
+                device_state_fingerprint: "device-state-2".to_owned(),
+            },
+            1_015,
+        )
+        .expect_err("conflicting duplicate refused");
+        assert!(matches!(
+            conflicting,
+            CoordinationError::Conflict {
+                code: "PREVIEW_TRANSITION_REFUSED",
+                ..
+            }
+        ));
+        let session = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        // Accepting the install observation starts the launch, so the session is
+        // at LAUNCHING with the first launch identity intact.
+        assert_eq!(session.stage, "LAUNCHING");
+        assert_eq!(
+            session
+                .launch
+                .as_ref()
+                .map(|launch| launch.launch_session_id.as_str()),
+            Some("launch-1")
+        );
+    }
+
+    #[test]
+    fn stale_preview_revision_is_refused_before_the_device_pipeline_runs() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-2"), 1_010).expect("started");
+        let mut adapter = FakeDeviceAdapter::new();
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(34),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        let error = execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor,
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_016,
+        )
+        .expect_err("stale revision refused");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_REVISION_CHANGED",
+                ..
+            }
+        ));
+        let session = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(session.preview_revision_id, "preview-rev-2");
+        assert_eq!(session.stage, "REQUEST_AUTHORIZED");
+    }
+
+    #[test]
+    fn device_pipeline_evidence_and_gates_carry_unique_monotonic_ids_and_lineage() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let mut adapter = FakeDeviceAdapter::new();
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(34),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor,
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_016,
+        )
+        .expect("device pipeline");
+
+        let evidence = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert!(evidence.len() >= 4, "one record per displayed stage");
+        for (index, record) in evidence.iter().enumerate() {
+            assert_eq!(record.project_id, PROJECT);
+            assert_eq!(record.task_id, TASK);
+            assert_eq!(record.preview_revision_id, "preview-rev-1");
+            assert_eq!(record.project_revision_id, "project-rev-1");
+            assert_eq!(record.checkpoint_id, "checkpoint-1");
+            assert!(
+                record.branch_id.is_empty(),
+                "an absent branchId is carried as absent, not asserted"
+            );
+            assert_eq!(record.device_id, session.device_id);
+            assert_eq!(record.artifact_fingerprint, "fingerprint-1");
+            assert!(record.event_sequence_start <= record.event_sequence_end);
+            assert!(record.projection_revision > 0);
+            assert!(!record.truth.is_empty());
+            assert!(!record.evidence_id.is_empty());
+            if index > 0 {
+                assert!(record.event_sequence_end > evidence[index - 1].event_sequence_end);
+                assert_eq!(
+                    record.event_sequence_start,
+                    evidence[index - 1].event_sequence_end + 1
+                );
+            }
+        }
+        let first = evidence.first().expect("first");
+        assert!(
+            first.evidence_refs.is_empty(),
+            "no evidence precedes the start stage"
+        );
+        assert!(
+            first.validation_refs.is_empty(),
+            "no gate precedes the start stage"
+        );
+        assert!(
+            first.runtime_session_id.is_none(),
+            "no runtime observation exists at start"
+        );
+        let last = evidence.last().expect("last");
+        assert!(
+            last.evidence_refs
+                .iter()
+                .any(|id| id.starts_with("evidence-launch-")),
+            "launch evidence is referenced: {:?}",
+            last.evidence_refs
+        );
+        assert!(
+            last.validation_refs
+                .iter()
+                .any(|id| id.starts_with("gate-launch-")),
+            "launch gate is referenced: {:?}",
+            last.validation_refs
+        );
+        // Install evidence and its gate stay in the record whose covered window
+        // produced them; they are not copied into every later record.
+        let install_record = evidence
+            .iter()
+            .find(|record| {
+                record
+                    .evidence_refs
+                    .iter()
+                    .any(|id| id.starts_with("evidence-install-"))
+            })
+            .expect("install evidence is referenced");
+        assert!(
+            install_record
+                .validation_refs
+                .iter()
+                .any(|id| id.starts_with("gate-install-")),
+            "install gate is referenced beside its evidence"
+        );
+        assert!(
+            !last
+                .evidence_refs
+                .iter()
+                .any(|id| id.starts_with("evidence-install-")),
+            "install evidence is outside the last record's window"
+        );
+        assert!(
+            !last
+                .validation_refs
+                .iter()
+                .any(|id| id.starts_with("gate-install-")),
+            "install gate is outside the last record's window"
+        );
+        assert!(!last.state_fingerprints.is_empty());
+        assert!(!last.observation_refs.is_empty());
+        assert!(
+            last.runtime_session_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty()),
+            "a runtime observation binds runtimeSessionId"
+        );
+        let mut ids = last.evidence_refs.clone();
+        ids.extend(last.validation_refs.clone());
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "ids collide: {ids:?}");
+        assert!(
+            [
+                "PREDICTED",
+                "SIMULATED",
+                "REQUESTED",
+                "OBSERVED",
+                "VERIFIED",
+                "STALE",
+                "INVALIDATED"
+            ]
+            .contains(&last.truth.as_str()),
+            "truth token is canonical: {}",
+            last.truth
+        );
+    }
+
+    #[test]
+    fn device_loss_invalidates_sync_evidence_with_lineage_and_preserves_the_record_history() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let mut adapter = FakeDeviceAdapter::new();
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(34),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor.clone(),
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_016,
+        )
+        .expect("device pipeline");
+        let before = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        let prior_ids: Vec<String> = before.iter().map(|r| r.evidence_id.clone()).collect();
+
+        invalidate_on_device_loss(
+            &ledger,
+            PROJECT,
+            TASK,
+            &session.emulator_session_id,
+            "emulator process terminated",
+            1_020,
+        )
+        .expect("invalidate");
+
+        let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(after.len(), before.len() + 1);
+        let invalidation = after.last().expect("invalidation evidence");
+        assert_eq!(invalidation.truth, "INVALIDATED");
+        for id in &prior_ids {
+            assert!(
+                invalidation.invalidated_evidence_ids.contains(id),
+                "prior evidence {id} is invalidated"
+            );
+        }
+        assert!(
+            invalidation
+                .invalidated_evidence_ids
+                .iter()
+                .any(|id| id.starts_with("evidence-install-"))
+        );
+
+        // A late device observation after the loss cannot revive the session.
+        let late = record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::Validating,
+            1_021,
+        )
+        .expect_err("late observation refused");
+        assert!(matches!(
+            late,
+            CoordinationError::Conflict {
+                code: "PREVIEW_TRANSITION_REFUSED",
+                ..
+            }
+        ));
+        let session_after = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(session_after.stage, "INVALIDATED");
+        assert_eq!(
+            session_after.invalidated_reason.as_deref(),
+            Some("emulator process terminated")
+        );
+        // The recorded history is append-only: the replay is deterministic.
+        assert_eq!(
+            preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("replay"),
+            after
+        );
+    }
+
+    #[test]
+    fn failed_candidate_is_restartable_and_sync_evidence_records_each_attempt() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::FailedCandidate,
+            1_020,
+        )
+        .expect("failed candidate");
+        let failed = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(failed.stage, "FAILED_CANDIDATE");
+        let evidence = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert!(evidence.len() >= 6);
+        // The failed candidate is replaced by a new revision (restartable).
+        let restarted =
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-2"), 1_030).expect("restarted");
+        assert_eq!(restarted["preview"]["previewRevisionId"], "preview-rev-2");
+        let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert!(after.len() > evidence.len());
+        assert_eq!(
+            after.last().expect("last").preview_revision_id,
+            "preview-rev-2"
+        );
+    }
+
+    #[test]
+    fn promotion_records_promotion_ref_and_device_loss_keeps_last_known_good() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        let required = record_profile(&ledger, &session.device_id, "preview-rev-1");
+        promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-1", required),
+            1_020,
+        )
+        .expect("promoted");
+        let evidence = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        let last = evidence.last().expect("last");
+        assert_eq!(last.truth, "VERIFIED");
+        assert_eq!(
+            last.promotion_record_ref.as_deref(),
+            Some(format!("event-{}", last.event_sequence_end).as_str()),
+            "the promotion ref names the promotion event in the event reference form"
+        );
+        assert_eq!(
+            last.event_ids,
+            vec![format!("event-{}", last.event_sequence_end)]
+        );
+        // The durable last-known-good survives a later device loss for rollback.
+        let promoted = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert!(promoted.last_known_good.is_some());
+        invalidate_on_device_loss(
+            &ledger,
+            PROJECT,
+            TASK,
+            &session.emulator_session_id,
+            "emulator lost after promotion",
+            1_030,
+        )
+        .expect("invalidate");
+        let after_loss = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert!(
+            after_loss.last_known_good.is_some(),
+            "last-known-good survives device loss for rollback"
+        );
+    }
+
+    #[test]
+    fn supervisor_restart_replays_session_and_sync_evidence_deterministically() {
+        let path =
+            std::env::temp_dir().join(format!("nirman-preview-restart-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let before = {
+            let ledger = Ledger::open(&path).expect("ledger");
+            TaskScheduler::new(&ledger)
+                .start(PROJECT, TASK, "build a notes app")
+                .expect("task");
+            let session = ManagedDeviceSession {
+                project_id: PROJECT.to_owned(),
+                device_id: "emulator-1".to_owned(),
+                emulator_session_id: "emulator-session-1".to_owned(),
+                api_level: 34,
+                started_at: 1_000,
+                ended_at: None,
+            };
+            record_managed_device_session(&ledger, &session).expect("device session");
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+            observe_to_validating(&ledger);
+            (
+                preview_session(&ledger, PROJECT, TASK)
+                    .expect("session")
+                    .expect("exists"),
+                preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence"),
+            )
+        };
+        let reopened = Ledger::open(&path).expect("reopen");
+        let session = preview_session(&reopened, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        let evidence =
+            preview_sync_evidence_records(&reopened, PROJECT, TASK).expect("replayed evidence");
+        assert_eq!(session, before.0);
+        assert_eq!(evidence, before.1);
+        assert!(evidence.len() >= 5);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sync_evidence_refs_stay_inside_each_records_sequence_window() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let mut adapter = FakeDeviceAdapter::new();
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(34),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor,
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_016,
+        )
+        .expect("device pipeline");
+
+        let records = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        let events = ledger.events_after(PROJECT, 0).expect("events");
+        for record in &records {
+            assert!(record.event_sequence_start <= record.event_sequence_end);
+            let expected: Vec<String> = events
+                .iter()
+                .filter(|event| {
+                    event.event_type == crate::evidence_projection::EVIDENCE_RECORDED_EVENT
+                        && event.task_id.as_deref() == Some(TASK)
+                        && event.sequence >= record.event_sequence_start
+                        && event.sequence <= record.event_sequence_end
+                })
+                .filter_map(|event| {
+                    event
+                        .payload
+                        .get("evidenceId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            assert_eq!(
+                record.evidence_refs, expected,
+                "evidenceRefs are exactly the evidence recorded in the covered window"
+            );
+            let gates = ledger
+                .list_build_gates(PROJECT, TASK, Some("project-rev-1"))
+                .expect("gates");
+            for gate_id in &record.validation_refs {
+                let gate = gates
+                    .iter()
+                    .find(|gate| &gate.gate_id == gate_id)
+                    .expect("a referenced gate exists for the revision");
+                assert!(
+                    gate.evidence_ids
+                        .iter()
+                        .any(|id| expected.iter().any(|evidence| evidence == id.as_str())),
+                    "gate {gate_id} is backed by evidence inside the covered window"
+                );
+            }
+            for reference in &record.event_ids {
+                let sequence: u64 = reference
+                    .strip_prefix("event-")
+                    .expect("event reference form")
+                    .parse()
+                    .expect("sequence");
+                assert!(sequence >= record.event_sequence_start);
+                assert!(sequence <= record.event_sequence_end);
+                assert!(
+                    events.iter().any(|event| event.sequence == sequence),
+                    "event reference {reference} resolves"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sync_evidence_branch_is_the_named_branch_or_explicitly_absent() {
+        let (named_ledger, _session) = fixture();
+        let mut named = start_payload("preview-rev-1");
+        named["branchId"] = json!("feature/preview-resilience");
+        start_at(&named_ledger, PROJECT, &named, 1_010).expect("named branch start");
+        let records =
+            preview_sync_evidence_records(&named_ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(
+            records.last().expect("start evidence").branch_id,
+            "feature/preview-resilience"
+        );
+
+        let (absent_ledger, _session) = fixture();
+        start_at(
+            &absent_ledger,
+            PROJECT,
+            &start_payload("preview-rev-1"),
+            1_010,
+        )
+        .expect("absent branch start");
+        let records =
+            preview_sync_evidence_records(&absent_ledger, PROJECT, TASK).expect("evidence");
+        assert!(
+            records.last().expect("start evidence").branch_id.is_empty(),
+            "an absent branchId is not replaced with a default branch"
+        );
+    }
+
+    #[test]
+    fn device_loss_before_the_first_observation_is_refused_without_fabricated_invalidation() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let before = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        let error = invalidate_on_device_loss(
+            &ledger,
+            PROJECT,
+            TASK,
+            &session.emulator_session_id,
+            "emulator lost before install",
+            1_020,
+        )
+        .expect_err("REQUEST_AUTHORIZED cannot reach INVALIDATED");
+        assert!(matches!(
+            error,
+            CoordinationError::Conflict {
+                code: "PREVIEW_TRANSITION_REFUSED",
+                ..
+            }
+        ));
+        let session_after = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(session_after.stage, "REQUEST_AUTHORIZED");
+        assert!(session_after.invalidated_reason.is_none());
+        let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(
+            after, before,
+            "no sync evidence claims an invalidation the state machine refused"
+        );
+        assert!(
+            live_managed_device_session(&ledger, PROJECT, None, 1_020)
+                .expect("query")
+                .is_none(),
+            "the lost emulator session ended"
+        );
+    }
+
+    #[test]
+    fn a_device_failure_before_the_first_observation_keeps_its_device_error_and_fabricates_no_invalidation()
+     {
+        for (step, expected_code, device_message) in [
+            (
+                "acquire",
+                "DEVICE_ACQUISITION_FAILED",
+                "emulator 5554 refused the acquisition",
+            ),
+            ("ready", "DEVICE_NOT_READY", "boot_completed never arrived"),
+        ] {
+            let (ledger, session) = fixture();
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+            let before = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+            let mut adapter = FakeDeviceAdapter::failing_at(step, device_message);
+            let descriptor = DeviceDescriptor {
+                device_id: session.device_id.clone(),
+                kind: nirman_android::device::DeviceKind::Emulator,
+                api_level: Some(34),
+                abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+                form_factor: "phone".to_owned(),
+            };
+            let error = execute_device_pipeline_with(
+                &ledger,
+                PROJECT,
+                TASK,
+                "preview-rev-1",
+                &mut adapter,
+                descriptor,
+                "/tmp/app-debug.apk",
+                "com.example.app",
+                ".MainActivity",
+                1_016,
+            )
+            .expect_err("the device step fails");
+
+            // D-01: the device failure keeps its own code and reason; the
+            // refused preview invalidation (PR-03) is reported beside it.
+            assert!(
+                matches!(
+                    &error,
+                    CoordinationError::Capability { code, .. } if *code == expected_code
+                ),
+                "step {step} keeps the device error code: {error:?}"
+            );
+            let CoordinationError::Capability { message, .. } = &error else {
+                unreachable!("checked above");
+            };
+            assert!(
+                message.contains(device_message),
+                "the device reason survives: {message}"
+            );
+            assert!(
+                message.contains("preview invalidation refused")
+                    && message.contains("PREVIEW_TRANSITION_REFUSED"),
+                "the refusal is reported without masking the cause: {message}"
+            );
+
+            let session_after = preview_session(&ledger, PROJECT, TASK)
+                .expect("session")
+                .expect("exists");
+            assert_eq!(session_after.stage, "REQUEST_AUTHORIZED");
+            assert!(session_after.invalidated_reason.is_none());
+            let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+            assert_eq!(
+                after, before,
+                "step {step}: no sync evidence claims an invalidation the state machine refused"
+            );
+            assert!(
+                live_managed_device_session(&ledger, PROJECT, None, 1_016)
+                    .expect("query")
+                    .is_none(),
+                "step {step}: the lost emulator session ended"
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_sync_evidence_always_carries_runtime_session_id_and_its_sibling_option_fields() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let events = ledger.events_after(PROJECT, 0).expect("events");
+        let start_evidence = events
+            .iter()
+            .find(|event| event.event_type == PREVIEW_SYNC_EVIDENCE_EVENT)
+            .expect("start sync evidence event");
+        let object = start_evidence
+            .payload
+            .as_object()
+            .expect("sync evidence payload is an object");
+        // `runtimeSessionId` is listed unconditionally by §1.40, so the persisted
+        // record carries the key even when no runtime observation binds it, and
+        // serializes it like its sibling option fields.
+        for field in [
+            "runtimeSessionId",
+            "promotionRecordRef",
+            "certificationDecisionRef",
+            "completionDecisionRef",
+        ] {
+            assert!(
+                object.contains_key(field),
+                "the persisted record carries the {field} key"
+            );
+            assert!(
+                start_evidence.payload[field].is_null(),
+                "{field} is null when no record binds it"
+            );
+        }
     }
 }
