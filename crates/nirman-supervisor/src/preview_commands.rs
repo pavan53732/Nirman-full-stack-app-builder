@@ -1127,51 +1127,42 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
 
     if let Err(error) = adapter.acquire(descriptor) {
         let reason = format!("device acquisition failed: {error}");
-        invalidate_on_device_loss(
+        return Err(device_step_failure(
             ledger,
             project_id,
             task_id,
             &current.emulator_session_id,
-            &reason,
+            "DEVICE_ACQUISITION_FAILED",
+            reason,
             now,
-        )?;
-        return Err(CoordinationError::Capability {
-            code: "DEVICE_ACQUISITION_FAILED",
-            message: reason,
-        });
+        ));
     }
     if let Err(error) = adapter.wait_ready(30_000) {
         let reason = format!("device did not become ready: {error}");
-        invalidate_on_device_loss(
+        return Err(device_step_failure(
             ledger,
             project_id,
             task_id,
             &current.emulator_session_id,
-            &reason,
+            "DEVICE_NOT_READY",
+            reason,
             now,
-        )?;
-        return Err(CoordinationError::Capability {
-            code: "DEVICE_NOT_READY",
-            message: reason,
-        });
+        ));
     }
 
     let install = match adapter.install(apk_path) {
         Ok(install) => install,
         Err(error) => {
             let reason = format!("apk install failed: {error}");
-            invalidate_on_device_loss(
+            return Err(device_step_failure(
                 ledger,
                 project_id,
                 task_id,
                 &current.emulator_session_id,
-                &reason,
+                "DEVICE_INSTALL_FAILED",
+                reason,
                 now,
-            )?;
-            return Err(CoordinationError::Capability {
-                code: "DEVICE_INSTALL_FAILED",
-                message: reason,
-            });
+            ));
         }
     };
     let install_obs = adapter.observation().clone();
@@ -1261,18 +1252,15 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
         Ok(launch) => launch,
         Err(error) => {
             let reason = format!("app launch failed: {error}");
-            invalidate_on_device_loss(
+            return Err(device_step_failure(
                 ledger,
                 project_id,
                 task_id,
                 &after_install.emulator_session_id,
-                &reason,
+                "DEVICE_LAUNCH_FAILED",
+                reason,
                 now,
-            )?;
-            return Err(CoordinationError::Capability {
-                code: "DEVICE_LAUNCH_FAILED",
-                message: reason,
-            });
+            ));
         }
     };
     let launch_obs = adapter.observation().clone();
@@ -1346,6 +1334,61 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
         },
         now,
     )
+}
+
+/// The safe text of a coordination error, `CODE: message`.
+fn coordination_message(error: &CoordinationError) -> String {
+    match error {
+        CoordinationError::Invalid { code, message }
+        | CoordinationError::Conflict { code, message }
+        | CoordinationError::Capability { code, message } => format!("{code}: {message}"),
+        CoordinationError::Ledger(error) => error.to_string(),
+    }
+}
+
+/// Return the error for a failed device step after recording the device loss.
+///
+/// The device failure stays the returned error: its `DEVICE_*` code and the
+/// device's own reason survive even when the preview state machine has no edge
+/// to `INVALIDATED` from the stage the session still holds (PR-03 keeps the
+/// committed truth honest; this keeps the cause of the loss visible). The
+/// invalidation outcome is appended to the message rather than replacing the
+/// device failure.
+fn device_step_failure(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+    emulator_session_id: &str,
+    code: &'static str,
+    reason: String,
+    now: u64,
+) -> CoordinationError {
+    match invalidate_on_device_loss(
+        ledger,
+        project_id,
+        task_id,
+        emulator_session_id,
+        &reason,
+        now,
+    ) {
+        Ok(()) => CoordinationError::Capability {
+            code,
+            message: reason,
+        },
+        Err(refusal) => {
+            let outcome = match &refusal {
+                CoordinationError::Conflict {
+                    code: "PREVIEW_TRANSITION_REFUSED",
+                    ..
+                } => "preview invalidation refused",
+                _ => "preview invalidation failed",
+            };
+            CoordinationError::Capability {
+                code,
+                message: format!("{reason}; {outcome}: {}", coordination_message(&refusal)),
+            }
+        }
+    }
 }
 
 /// End a lost managed emulator session, mark any preview bound to it stale, and
@@ -1674,9 +1717,9 @@ pub(crate) struct PreviewSyncEvidenceRecord {
     pub branch_id: String,
     /// `deviceId`.
     pub device_id: String,
-    /// `runtimeSessionId` bound by a launch/runtime observation; absent when no
-    /// runtime observation exists yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `runtimeSessionId` the launch/runtime observation bound; `null` until a
+    /// runtime observation exists (the field is always present so the persisted
+    /// record keeps the canonical §1.40 field set).
     pub runtime_session_id: Option<String>,
     /// `artifactFingerprint`.
     pub artifact_fingerprint: String,
@@ -2800,6 +2843,8 @@ mod tests {
     struct FakeDeviceAdapter {
         record: nirman_android::device::AndroidDeviceAdapterRecord,
         obs: nirman_android::device::DeviceOperationObservation,
+        /// The step that fails and the device's own failure text, when set.
+        failure: Option<(&'static str, &'static str)>,
     }
 
     impl FakeDeviceAdapter {
@@ -2821,6 +2866,33 @@ mod tests {
                     failure_classification: String::new(),
                     invalidation_dependencies: Vec::new(),
                 },
+                failure: None,
+            }
+        }
+
+        /// A test double whose `step` ("acquire", "ready", "install", or
+        /// "launch") fails with the device adapter's own error text.
+        fn failing_at(step: &'static str, message: &'static str) -> Self {
+            Self {
+                failure: Some((step, message)),
+                ..Self::new()
+            }
+        }
+
+        fn fails_at(&self, step: &str) -> Option<nirman_android::device::DeviceAdapterError> {
+            match self.failure {
+                Some((failed_step, message)) if failed_step == step => {
+                    let kind = match step {
+                        "acquire" => nirman_android::device::DeviceAdapterErrorKind::Acquisition,
+                        "ready" => nirman_android::device::DeviceAdapterErrorKind::Unavailable,
+                        "install" => nirman_android::device::DeviceAdapterErrorKind::Install,
+                        _ => nirman_android::device::DeviceAdapterErrorKind::Launch,
+                    };
+                    Some(nirman_android::device::DeviceAdapterError::new(
+                        kind, message,
+                    ))
+                }
+                _ => None,
             }
         }
     }
@@ -2847,6 +2919,9 @@ mod tests {
             nirman_android::device::DeviceAcquisitionResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("acquire") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceAcquisitionResult {
                 observation: self.obs.clone(),
                 device_id: descriptor.device_id,
@@ -2880,6 +2955,9 @@ mod tests {
             nirman_android::device::DeviceReadyResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("ready") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceReadyResult {
                 observation: self.obs.clone(),
                 ready: true,
@@ -2894,6 +2972,9 @@ mod tests {
             nirman_android::device::DeviceInstallResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("install") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceInstallResult {
                 observation: self.obs.clone(),
                 installed: true,
@@ -2918,6 +2999,9 @@ mod tests {
             nirman_android::device::DeviceLaunchResult,
             nirman_android::device::DeviceAdapterError,
         > {
+            if let Some(error) = self.fails_at("launch") {
+                return Err(error);
+            }
             Ok(nirman_android::device::DeviceLaunchResult {
                 observation: self.obs.clone(),
                 launched: true,
@@ -3879,5 +3963,115 @@ mod tests {
                 .is_none(),
             "the lost emulator session ended"
         );
+    }
+
+    #[test]
+    fn a_device_failure_before_the_first_observation_keeps_its_device_error_and_fabricates_no_invalidation()
+     {
+        for (step, expected_code, device_message) in [
+            (
+                "acquire",
+                "DEVICE_ACQUISITION_FAILED",
+                "emulator 5554 refused the acquisition",
+            ),
+            ("ready", "DEVICE_NOT_READY", "boot_completed never arrived"),
+        ] {
+            let (ledger, session) = fixture();
+            start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+            let before = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+            let mut adapter = FakeDeviceAdapter::failing_at(step, device_message);
+            let descriptor = DeviceDescriptor {
+                device_id: session.device_id.clone(),
+                kind: nirman_android::device::DeviceKind::Emulator,
+                api_level: Some(34),
+                abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+                form_factor: "phone".to_owned(),
+            };
+            let error = execute_device_pipeline_with(
+                &ledger,
+                PROJECT,
+                TASK,
+                "preview-rev-1",
+                &mut adapter,
+                descriptor,
+                "/tmp/app-debug.apk",
+                "com.example.app",
+                ".MainActivity",
+                1_016,
+            )
+            .expect_err("the device step fails");
+
+            // D-01: the device failure keeps its own code and reason; the
+            // refused preview invalidation (PR-03) is reported beside it.
+            assert!(
+                matches!(
+                    &error,
+                    CoordinationError::Capability { code, .. } if *code == expected_code
+                ),
+                "step {step} keeps the device error code: {error:?}"
+            );
+            let CoordinationError::Capability { message, .. } = &error else {
+                unreachable!("checked above");
+            };
+            assert!(
+                message.contains(device_message),
+                "the device reason survives: {message}"
+            );
+            assert!(
+                message.contains("preview invalidation refused")
+                    && message.contains("PREVIEW_TRANSITION_REFUSED"),
+                "the refusal is reported without masking the cause: {message}"
+            );
+
+            let session_after = preview_session(&ledger, PROJECT, TASK)
+                .expect("session")
+                .expect("exists");
+            assert_eq!(session_after.stage, "REQUEST_AUTHORIZED");
+            assert!(session_after.invalidated_reason.is_none());
+            let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+            assert_eq!(
+                after, before,
+                "step {step}: no sync evidence claims an invalidation the state machine refused"
+            );
+            assert!(
+                live_managed_device_session(&ledger, PROJECT, None, 1_016)
+                    .expect("query")
+                    .is_none(),
+                "step {step}: the lost emulator session ended"
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_sync_evidence_always_carries_runtime_session_id_and_its_sibling_option_fields() {
+        let (ledger, _session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let events = ledger.events_after(PROJECT, 0).expect("events");
+        let start_evidence = events
+            .iter()
+            .find(|event| event.event_type == PREVIEW_SYNC_EVIDENCE_EVENT)
+            .expect("start sync evidence event");
+        let object = start_evidence
+            .payload
+            .as_object()
+            .expect("sync evidence payload is an object");
+        // `runtimeSessionId` is listed unconditionally by §1.40, so the persisted
+        // record carries the key even when no runtime observation binds it, and
+        // serializes it like its sibling option fields.
+        for field in [
+            "runtimeSessionId",
+            "promotionRecordRef",
+            "certificationDecisionRef",
+            "completionDecisionRef",
+        ] {
+            assert!(
+                object.contains_key(field),
+                "the persisted record carries the {field} key"
+            );
+            assert!(
+                start_evidence.payload[field].is_null(),
+                "{field} is null when no record binds it"
+            );
+        }
     }
 }

@@ -336,6 +336,7 @@ async fn a_preview_starts_against_a_managed_emulator_and_is_refused_without_one(
     }
     let (mut supervisor, pipe) = Supervisor::spawn(&db);
 
+    let workspace = std::env::temp_dir().join(format!("nirman-preview-ws-{}", std::process::id()));
     let preview_payload = |task: &str| {
         json!({
             "taskId": task,
@@ -350,6 +351,10 @@ async fn a_preview_starts_against_a_managed_emulator_and_is_refused_without_one(
             "artifactId": "artifact-1",
             "artifactFingerprint": "fingerprint-1",
             "buildIdentity": "build-1",
+            // The previewed artifact is served from an authorized workspace, so
+            // the request names it rather than relying on a substituted temp
+            // directory (BS §71.0, §71.1).
+            "workspaceRoot": workspace.to_string_lossy(),
         })
     };
 
