@@ -5,6 +5,9 @@
 //! `RECOVERING` or that the task be left to its owner. The [`crate::SessionReducer`]
 //! is the only authority that commits those proposals.
 
+use crate::change_intelligence::{
+    ChangeIntelligenceRecoveryJob, ChangeIntelligenceStoreError, schedule_change_recovery,
+};
 use crate::ledger::{Ledger, LedgerError, TaskRecord};
 use crate::session::{TransitionActor, TransitionProposal};
 use nirman_domain::lifecycle::TaskExecutionState;
@@ -51,5 +54,22 @@ impl<'a> RecoveryAuthority<'a> {
                 }
             })
             .collect())
+    }
+
+    /// Schedule the `ChangeIntelligenceRecoveryJob` set of a project
+    /// (BS §83.2 step 3; TA §87.6).
+    ///
+    /// A committed `ConstructionTransaction` found without its
+    /// `ChangeReportRecord` obligation gets exactly one `INCOMPLETE` record
+    /// created here, idempotently keyed by `transactionId`; every record still
+    /// `INCOMPLETE` then yields one reconstruction job. The job is owned by
+    /// this authority and is safe to schedule repeatedly: a repeated scan
+    /// creates no duplicate record and returns the same job set.
+    pub fn schedule_change_intelligence_recovery(
+        &self,
+        project_id: &str,
+        now: &str,
+    ) -> Result<Vec<ChangeIntelligenceRecoveryJob>, ChangeIntelligenceStoreError> {
+        schedule_change_recovery(self.ledger, project_id, now)
     }
 }

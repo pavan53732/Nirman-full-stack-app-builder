@@ -220,9 +220,11 @@ fn the_ledger_schema_is_versioned() {
     // (TA §84.2); v13 adds durable declared validation_plans (schema §2.49,
     // TA §58.9); v14 adds durable skill_admissions and skill_invocation_records
     // (TA §19.1, §57.5, milestone M119); v15 (M110) adds durable continuation
-    // triggers (BS §27.11; TA §76.1) and specialist gate handoffs (TA §76.3).
+    // triggers (BS §27.11; TA §76.1) and specialist gate handoffs (TA §76.3);
+    // v16 (M122) adds committed_change_units and change_report_records
+    // (schema §1.74, BS §83, TA §87.5).
     // Migrations are additive; no earlier version is rewritten.
-    assert_eq!(ledger.schema_version().expect("version"), 15);
+    assert_eq!(ledger.schema_version().expect("version"), 16);
 }
 /// A checkpoint record as the workspace writes it.
 fn checkpoint_body(id: &str, revision: &str, retention: &str) -> serde_json::Value {

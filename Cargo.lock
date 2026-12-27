@@ -688,6 +688,9 @@ dependencies = [
  "nirman-control-plane",
  "nirman-domain",
  "nirman-evidence",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

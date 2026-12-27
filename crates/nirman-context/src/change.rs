@@ -15,11 +15,16 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 /// The status of a `ChangeReportRecord` (BS §83.1).
 ///
 /// It is the authoritative lifecycle state of the reporting unit;
 /// `ChangeImpactReport.projectionStatus` is immutable and informational.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ChangeReportStatus {
     /// The report has not been projected yet.
     #[default]
@@ -51,7 +56,10 @@ impl ChangeReportStatus {
 }
 
 /// The immutable projection status of a `ChangeImpactReport`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProjectionStatus {
     /// The projection is complete.
     #[default]
@@ -68,7 +76,10 @@ impl ProjectionStatus {
 }
 
 /// The single authoritative causal source of a mutation (BS §83.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ChangeCauseType {
     /// A construction requirement.
     #[default]
@@ -99,7 +110,10 @@ impl ChangeCauseType {
 /// The deterministic source precedence of TA §87.2.
 ///
 /// The variants are declared in precedence order, highest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SourcePrecedence {
     /// The committed `ConstructionTransaction`.
     #[default]
@@ -158,7 +172,10 @@ impl SourcePrecedence {
 }
 
 /// Which source a `ChangeImpactReport` field came from (TA §87.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FieldProvenance {
     /// Supplied by the projector itself.
     #[default]
@@ -193,7 +210,8 @@ impl FieldProvenance {
 }
 
 /// The canonical `ChangeImpactReport` (nirman-schemas.md §1.75).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChangeImpactReport {
     /// `reportId`, assigned by the projector.
     pub report_id: String,
@@ -405,7 +423,8 @@ impl ChangeContextInputs {
 }
 
 /// The canonical `ChangeReportRecord` (nirman-schemas.md §1.74).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChangeReportRecord {
     /// `recordId`.
     pub record_id: String,
