@@ -533,7 +533,10 @@ public sealed class E2ETransportCommandSuite
             ["android.synthesis.build"] = CommandPayloads.SynthesizeAndroidBuild("task-e2e", workspaceRoot),
             ["android.project.scaffold"] = CommandPayloads.ScaffoldAndroidProject(
                 "S-1-5-21-1-2-3-1001", new JsonObject()),
-            ["preview.start"] = CommandPayloads.StartPreview(new PreviewStartRequest(previewIdentity)),
+            ["preview.start"] = CommandPayloads.StartPreview(new PreviewStartRequest(previewIdentity)
+            {
+                WorkspaceRoot = workspaceRoot,
+            }),
             ["preview.stop"] = CommandPayloads.StopPreview(new PreviewStopRequest("task-e2e")),
             ["preview.promote"] = CommandPayloads.PromotePreview(new PreviewPromotionRequest(
                 "task-e2e", "preview-1", new PromotionEvidenceProfile())),

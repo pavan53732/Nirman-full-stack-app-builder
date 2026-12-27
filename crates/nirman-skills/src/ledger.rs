@@ -699,16 +699,23 @@ impl SkillLedger {
         &self.invocations
     }
 
-    /// Marks every live invocation bound to the changed fingerprint or
-    /// revision as invalidated, returning the affected invocation ids.
+    /// Marks every live invocation bound to a changed environment
+    /// fingerprint, skill version, or project revision as invalidated,
+    /// returning the affected invocation ids (TA §19.1: an invocation is
+    /// invalidated when the environment fingerprint, skill version, or project
+    /// revision it was bound to changes).
     ///
-    /// Passing `None` for an axis leaves it unchecked. This sets
-    /// `invalidatedBy`; downstream evidence invalidation is the evidence
-    /// authority's dependency-graph work (TA §23).
+    /// Passing `None` for an axis leaves it unchecked. `skill_versions` maps a
+    /// skill id to the version the ledger currently resolves for it; a live
+    /// invocation whose pinned `skillVersion` (ADR-154) differs from its
+    /// skill's entry is invalidated. This sets `invalidatedBy`; downstream
+    /// evidence invalidation is the evidence authority's dependency-graph work
+    /// (TA §23).
     pub fn invalidate_dependent_invocations(
         &mut self,
         environment_fingerprint: Option<&str>,
         project_revision: Option<&str>,
+        skill_versions: Option<&BTreeMap<String, String>>,
         reason: &str,
     ) -> Vec<String> {
         let mut invalidated = Vec::new();
@@ -720,7 +727,10 @@ impl SkillLedger {
                 .is_some_and(|current| current != invocation.environment_fingerprint);
             let revision_changed =
                 project_revision.is_some_and(|current| current != invocation.project_revision);
-            if fingerprint_changed || revision_changed {
+            let version_changed = skill_versions
+                .and_then(|versions| versions.get(&invocation.skill_id))
+                .is_some_and(|current| *current != invocation.skill_version);
+            if fingerprint_changed || revision_changed || version_changed {
                 invocation.invalidated_by = Some(reason.to_owned());
                 invalidated.push(invocation.invocation_id.clone());
             }

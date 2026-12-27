@@ -427,6 +427,19 @@ public static class CommandPayloads
     public static JsonObject StartPreview(PreviewStartRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.WorkspaceRoot))
+        {
+            // `workspaceRoot` is a required field of PreviewRequest
+            // (nirman-schemas.md §2.63). The previewed artifact is built inside
+            // and served from an authorized workspace, so a request without one
+            // is refused at the client boundary instead of being sent to the
+            // supervisor to refuse as MISSING_FIELD or being substituted with
+            // an unapproved directory (BS §71.0).
+            throw new ArgumentException(
+                "preview.start requires the authorized workspaceRoot of the open project.",
+                nameof(request));
+        }
+
         var identity = request.Identity;
         var payload = new JsonObject
         {
@@ -449,7 +462,7 @@ public static class CommandPayloads
         AddIfPresent(payload, "requestedMode", request.RequestedMode);
         AddIfPresent(payload, "selectedLanguage", request.SelectedLanguage);
         AddIfPresent(payload, "selectedUiFramework", request.SelectedUiFramework);
-        AddIfPresent(payload, "workspaceRoot", request.WorkspaceRoot);
+        payload["workspaceRoot"] = request.WorkspaceRoot;
         AddIfPresent(payload, "policyDecisionId", request.PolicyDecisionId);
         if (request.AndroidApiLevel is { } apiLevel)
         {
@@ -848,7 +861,11 @@ public sealed record PreviewStartRequest(PreviewBuildIdentity Identity)
     /// <summary>The selected generated-app UI framework.</summary>
     public string? SelectedUiFramework { get; init; }
 
-    /// <summary>The workspace root the preview build reads.</summary>
+    /// <summary>
+    /// The workspace root the preview build reads. Required: the field is part
+    /// of the canonical PreviewRequest (nirman-schemas.md §2.63), and the
+    /// supervisor refuses `preview.start` without it (`WORKSPACE_REQUIRED`).
+    /// </summary>
     public string? WorkspaceRoot { get; init; }
 
     /// <summary>The changed paths the preview is scoped to.</summary>

@@ -4,7 +4,10 @@
 use nirman_control_plane::{
     Ledger, LedgerError, SessionReducer, SessionTransitionProposal, TaskScheduler, TransitionActor,
 };
+use nirman_domain::ids::EvidenceId;
 use nirman_domain::lifecycle::{ProductLifecycleState, TaskExecutionState};
+use nirman_domain::validation::ValidationPlan;
+use nirman_evidence::{BuildGateRecord, GateStage, ValidationOutcome};
 
 fn temp_db(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("nirman-m2-tests");
@@ -487,4 +490,165 @@ fn recovery_only_proposes_and_the_reducer_commits() {
         ledger.task("t").expect("read").expect("exists").state,
         TaskExecutionState::Recovering
     );
+}
+
+#[test]
+fn build_gate_records_survive_a_restart_and_rerecording_preserves_invalidation() {
+    // F-09 (v12) + F-06: `build_gate_records` (TA §84.2) are durable across a
+    // restart, and re-recording an existing gate_id refreshes the observation
+    // fields without clearing the recorded invalidation.
+    let path = temp_db("build-gates");
+    let _ = std::fs::remove_file(&path);
+    let mut compile = BuildGateRecord::new(
+        "gate-compile-1",
+        GateStage::Compile,
+        "android",
+        "env-1",
+        "rev-1",
+    )
+    .with_result(
+        "op-compile-1",
+        vec![EvidenceId::new("EV-1")],
+        ValidationOutcome::Verified,
+    );
+    compile.recorded_at = 1_000;
+    let mut target_build = BuildGateRecord::new(
+        "gate-target-build-1",
+        GateStage::TargetBuild,
+        "android",
+        "env-1",
+        "rev-1",
+    )
+    .with_result(
+        "op-target-build-1",
+        vec![EvidenceId::new("EV-2")],
+        ValidationOutcome::Verified,
+    );
+    target_build.recorded_at = 1_001;
+
+    {
+        let ledger = Ledger::open(&path).expect("open");
+        ledger
+            .record_build_gate("p", "t", &compile)
+            .expect("compile gate");
+        ledger
+            .record_build_gate("p", "t", &target_build)
+            .expect("target build gate");
+    }
+
+    let ledger = Ledger::open(&path).expect("reopen");
+    let active = ledger
+        .list_build_gates("p", "t", Some("rev-1"))
+        .expect("list");
+    assert_eq!(active.len(), 2, "both gate records survive the restart");
+    assert_eq!(active[0].gate_id, "gate-compile-1");
+    assert_eq!(active[0].stage, GateStage::Compile);
+    assert_eq!(active[0].evidence_ids, vec![EvidenceId::new("EV-1")]);
+    assert_eq!(active[0].result, ValidationOutcome::Verified);
+    assert_eq!(active[0].recorded_at, 1_000);
+    assert_eq!(active[1].gate_id, "gate-target-build-1");
+    assert_eq!(active[1].stage, GateStage::TargetBuild);
+
+    let invalidated = ledger
+        .invalidate_build_gates("p", "t", Some("rev-1"), "source changed under the gate")
+        .expect("invalidate");
+    assert_eq!(invalidated, 2);
+    assert!(
+        ledger
+            .list_build_gates("p", "t", None)
+            .expect("list")
+            .is_empty(),
+        "an invalidated gate is no longer an active gate"
+    );
+
+    let mut refreshed = compile.clone();
+    refreshed.recorded_at = 2_000;
+    ledger
+        .record_build_gate("p", "t", &refreshed)
+        .expect("re-record");
+    assert!(
+        ledger
+            .list_build_gates("p", "t", Some("rev-1"))
+            .expect("list")
+            .is_empty(),
+        "a re-recorded gate stays invalidated; invalidation history is preserved"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn validation_plans_survive_a_restart_and_invalidate_by_revision() {
+    // F-09 (v13): `validation_plans` (BS §52.10.1, TA §58.9) are durable across
+    // a restart and invalidate per project revision.
+    let path = temp_db("validation-plans");
+    let _ = std::fs::remove_file(&path);
+    let plan = |plan_id: &str, revision: &str| ValidationPlan {
+        plan_id: plan_id.to_owned(),
+        task_id: "t".to_owned(),
+        project_revision: revision.to_owned(),
+        affected_nodes: vec!["node-1".to_owned()],
+        required_checks: vec!["check-1".to_owned()],
+        focused_checks: Vec::new(),
+        expanded_checks: Vec::new(),
+        risk_score: 0.25,
+        device_matrix: Vec::new(),
+        resource_reservations: Vec::new(),
+        stop_conditions: Vec::new(),
+        evidence_requirements: vec!["build".to_owned()],
+        check_bindings: Vec::new(),
+        unresolved_mandatory_checks: Vec::new(),
+    };
+
+    {
+        let ledger = Ledger::open(&path).expect("open");
+        ledger
+            .record_validation_plan("p", &plan("plan-1", "rev-1"))
+            .expect("plan-1");
+        ledger
+            .record_validation_plan("p", &plan("plan-2", "rev-2"))
+            .expect("plan-2");
+    }
+
+    let ledger = Ledger::open(&path).expect("reopen");
+    assert_eq!(
+        ledger.validation_plan("p", "plan-1").expect("load"),
+        Some(plan("plan-1", "rev-1"))
+    );
+    assert_eq!(
+        ledger
+            .list_validation_plans("p", "t", None)
+            .expect("list")
+            .len(),
+        2
+    );
+    assert_eq!(
+        ledger
+            .list_validation_plans("p", "t", Some("rev-1"))
+            .expect("list"),
+        vec![plan("plan-1", "rev-1")]
+    );
+
+    // Re-recording the same plan is idempotent; a changed record under an
+    // existing plan_id is rejected.
+    ledger
+        .record_validation_plan("p", &plan("plan-1", "rev-1"))
+        .expect("identical re-record is idempotent");
+    let mut changed = plan("plan-1", "rev-1");
+    changed.risk_score = 0.5;
+    assert!(matches!(
+        ledger.record_validation_plan("p", &changed),
+        Err(LedgerError::InvalidValidationPlan(_))
+    ));
+
+    let invalidated = ledger
+        .invalidate_validation_plans("p", "t", Some("rev-1"), "dependency changed")
+        .expect("invalidate");
+    assert_eq!(invalidated, 1);
+    assert_eq!(ledger.validation_plan("p", "plan-1").expect("load"), None);
+    assert_eq!(
+        ledger.list_validation_plans("p", "t", None).expect("list"),
+        vec![plan("plan-2", "rev-2")],
+        "only the invalidated revision leaves the active plans"
+    );
+    let _ = std::fs::remove_file(&path);
 }

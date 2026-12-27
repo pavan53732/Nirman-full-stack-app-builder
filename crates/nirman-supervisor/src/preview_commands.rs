@@ -1346,14 +1346,15 @@ fn coordination_message(error: &CoordinationError) -> String {
     }
 }
 
-/// Return the error for a failed device step after recording the device loss.
+/// Return the error for a failed device step after invalidating the lost
+/// bound preview.
 ///
 /// The device failure stays the returned error: its `DEVICE_*` code and the
-/// device's own reason survive even when the preview state machine has no edge
-/// to `INVALIDATED` from the stage the session still holds (PR-03 keeps the
-/// committed truth honest; this keeps the cause of the loss visible). The
-/// invalidation outcome is appended to the message rather than replacing the
-/// device failure.
+/// device's own reason are kept, so the cause of the loss stays visible. The
+/// bound preview is invalidated through `invalidate_on_device_loss` first
+/// (TA §73.4; build spec §77.3, §77.4). An invalidation that itself fails is a
+/// defensive path: its outcome is appended to the message rather than
+/// replacing the device failure.
 fn device_step_failure(
     ledger: &Ledger,
     project_id: &str,
@@ -1391,8 +1392,17 @@ fn device_step_failure(
     }
 }
 
-/// End a lost managed emulator session, mark any preview bound to it stale, and
+/// End a lost managed emulator session, invalidate any preview bound to it, and
 /// invalidate device-bound `BuildGateRecord`s.
+///
+/// Device loss invalidates device-bound observations (build spec §77.3) and
+/// emulator session loss invalidates device-bound preview and evidence (build
+/// spec §77.4). Every stage a bound preview can hold reaches `INVALIDATED`
+/// through the TA §73.4 machine — directly, or after `RECOVERING` — so
+/// `REQUEST_AUTHORIZED`, `STALE`, and `FAILED_CANDIDATE` previews are
+/// invalidated too, and `INVALIDATED` stays restartable (TA §73.7) so a new
+/// candidate can still start. A preview that is already `INVALIDATED` has no
+/// successor; its device-bound gates are invalidated below all the same.
 pub fn invalidate_on_device_loss(
     ledger: &Ledger,
     project_id: &str,
@@ -1404,23 +1414,28 @@ pub fn invalidate_on_device_loss(
     end_managed_device_session(ledger, project_id, emulator_session_id, now)?;
     if let Some(mut record) = preview_session(ledger, project_id, task_id)?
         && record.emulator_session_id == emulator_session_id
-        && !restartable(record.pipeline_stage())
+        && !matches!(record.pipeline_stage(), Some(PreviewStage::Invalidated))
     {
         let mut coordinator = restore(&record)?;
         if coordinator.invalidate(reason).is_err() {
-            // A stage without a direct edge to INVALIDATED recovers (or goes
-            // stale) first. The record is persisted only when the coordinator
-            // actually reached INVALIDATED.
+            // A stage without a direct edge to INVALIDATED recovers first. The
+            // record is persisted only when the coordinator actually reached
+            // INVALIDATED.
             let mut invalidated = coordinator.advance(PreviewStage::Recovering).is_ok()
                 && coordinator.invalidate(reason).is_ok();
             if !invalidated && coordinator.advance(PreviewStage::Stale).is_ok() {
                 invalidated = coordinator.invalidate(reason).is_ok();
             }
             if !invalidated {
-                // REQUEST_AUTHORIZED has no edge to RECOVERING, STALE, or
-                // INVALIDATED. The device-bound gates are invalidated and the
-                // session keeps the stage it actually holds: no record claims
-                // an invalidation the state machine refused (BS §69.8).
+                // Every stage a persisted preview can hold reaches INVALIDATED
+                // for device loss (TA §73.4; build spec §77.3, §77.4):
+                // REQUEST_AUTHORIZED, VALIDATING, PROMOTED_CURRENT,
+                // FAILED_CANDIDATE, STALE, and RECOVERING invalidate directly,
+                // and the remaining pipeline stages reach it after RECOVERING.
+                // This refusal is therefore defensive: if the state machine
+                // ever refuses a stage, the device-bound gates are invalidated
+                // and the session keeps the stage it actually holds, so no
+                // record claims an invalidation the state machine refused.
                 ledger.invalidate_build_gates(project_id, task_id, None, reason)?;
                 return Err(CoordinationError::Conflict {
                     code: "PREVIEW_TRANSITION_REFUSED",
@@ -3927,11 +3942,11 @@ mod tests {
     }
 
     #[test]
-    fn device_loss_before_the_first_observation_is_refused_without_fabricated_invalidation() {
+    fn device_loss_before_the_first_observation_invalidates_the_bound_preview() {
         let (ledger, session) = fixture();
         start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
         let before = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
-        let error = invalidate_on_device_loss(
+        invalidate_on_device_loss(
             &ledger,
             PROJECT,
             TASK,
@@ -3939,24 +3954,28 @@ mod tests {
             "emulator lost before install",
             1_020,
         )
-        .expect_err("REQUEST_AUTHORIZED cannot reach INVALIDATED");
-        assert!(matches!(
-            error,
-            CoordinationError::Conflict {
-                code: "PREVIEW_TRANSITION_REFUSED",
-                ..
-            }
-        ));
+        .expect("device loss invalidates the bound preview (TA §73.4; build spec §77.3)");
         let session_after = preview_session(&ledger, PROJECT, TASK)
             .expect("session")
             .expect("exists");
-        assert_eq!(session_after.stage, "REQUEST_AUTHORIZED");
-        assert!(session_after.invalidated_reason.is_none());
-        let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(session_after.stage, "INVALIDATED");
         assert_eq!(
-            after, before,
-            "no sync evidence claims an invalidation the state machine refused"
+            session_after.invalidated_reason.as_deref(),
+            Some("emulator lost before install")
         );
+        let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(after.len(), before.len() + 1);
+        let invalidation = after.last().expect("invalidation evidence");
+        assert_eq!(invalidation.truth, "INVALIDATED");
+        for record in &before {
+            assert!(
+                invalidation
+                    .invalidated_evidence_ids
+                    .contains(&record.evidence_id),
+                "prior evidence {} is invalidated",
+                record.evidence_id
+            );
+        }
         assert!(
             live_managed_device_session(&ledger, PROJECT, None, 1_020)
                 .expect("query")
@@ -3966,8 +3985,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_failure_before_the_first_observation_keeps_its_device_error_and_fabricates_no_invalidation()
-     {
+    fn a_device_step_failure_keeps_its_device_error_and_invalidates_the_bound_preview() {
         for (step, expected_code, device_message) in [
             (
                 "acquire",
@@ -3975,6 +3993,16 @@ mod tests {
                 "emulator 5554 refused the acquisition",
             ),
             ("ready", "DEVICE_NOT_READY", "boot_completed never arrived"),
+            (
+                "install",
+                "DEVICE_INSTALL_FAILED",
+                "adb install returned INSTALL_FAILED_INSUFFICIENT_STORAGE",
+            ),
+            (
+                "launch",
+                "DEVICE_LAUNCH_FAILED",
+                "am start returned Error: Activity not started",
+            ),
         ] {
             let (ledger, session) = fixture();
             start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
@@ -4001,8 +4029,7 @@ mod tests {
             )
             .expect_err("the device step fails");
 
-            // D-01: the device failure keeps its own code and reason; the
-            // refused preview invalidation (PR-03) is reported beside it.
+            // D-01: the device failure keeps its own code and reason.
             assert!(
                 matches!(
                     &error,
@@ -4017,22 +4044,44 @@ mod tests {
                 message.contains(device_message),
                 "the device reason survives: {message}"
             );
-            assert!(
-                message.contains("preview invalidation refused")
-                    && message.contains("PREVIEW_TRANSITION_REFUSED"),
-                "the refusal is reported without masking the cause: {message}"
-            );
 
+            // G-01: the step failure loses the emulator session, so the bound
+            // preview invalidates from the stage it holds and the invalidation
+            // is recorded truthfully (TA §73.4; build spec §77.3, §77.4).
             let session_after = preview_session(&ledger, PROJECT, TASK)
                 .expect("session")
                 .expect("exists");
-            assert_eq!(session_after.stage, "REQUEST_AUTHORIZED");
-            assert!(session_after.invalidated_reason.is_none());
-            let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
             assert_eq!(
-                after, before,
-                "step {step}: no sync evidence claims an invalidation the state machine refused"
+                session_after.stage, "INVALIDATED",
+                "step {step} invalidates the bound preview"
             );
+            let reason = session_after
+                .invalidated_reason
+                .as_deref()
+                .unwrap_or_else(|| panic!("step {step} records the invalidation reason"));
+            assert!(
+                reason.contains(device_message),
+                "step {step}: the invalidation reason keeps the device cause: {reason}"
+            );
+            let after = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+            assert!(
+                after.len() > before.len(),
+                "step {step}: the invalidation is recorded as sync evidence"
+            );
+            let invalidation = after.last().expect("invalidation evidence");
+            assert_eq!(
+                invalidation.truth, "INVALIDATED",
+                "step {step}: the last sync evidence record is the invalidation"
+            );
+            for record in &after[..after.len() - 1] {
+                assert!(
+                    invalidation
+                        .invalidated_evidence_ids
+                        .contains(&record.evidence_id),
+                    "step {step}: prior evidence {} is invalidated",
+                    record.evidence_id
+                );
+            }
             assert!(
                 live_managed_device_session(&ledger, PROJECT, None, 1_016)
                     .expect("query")
@@ -4040,6 +4089,108 @@ mod tests {
                 "step {step}: the lost emulator session ended"
             );
         }
+    }
+
+    #[test]
+    fn device_loss_invalidates_a_stale_or_failed_candidate_and_it_stays_restartable() {
+        // Case 1: a promoted preview that went STALE keeps its last-known-good
+        // record and is still invalidated when the emulator bound to it is lost.
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        let required = record_profile(&ledger, &session.device_id, "preview-rev-1");
+        promote_at(
+            &ledger,
+            PROJECT,
+            &promote_payload("preview-rev-1", required),
+            1_020,
+        )
+        .expect("promoted");
+        record_device_observation(&ledger, PROJECT, TASK, &DeviceObservation::Stale, 1_022)
+            .expect("stale");
+        assert_eq!(
+            preview_session(&ledger, PROJECT, TASK)
+                .expect("session")
+                .expect("exists")
+                .stage,
+            "STALE"
+        );
+        invalidate_on_device_loss(
+            &ledger,
+            PROJECT,
+            TASK,
+            &session.emulator_session_id,
+            "emulator lost while the preview was stale",
+            1_024,
+        )
+        .expect("device loss invalidates the stale bound preview (TA §73.4; build spec §77.3)");
+        let stale_after = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(stale_after.stage, "INVALIDATED");
+        assert_eq!(
+            stale_after.invalidated_reason.as_deref(),
+            Some("emulator lost while the preview was stale")
+        );
+        assert!(
+            stale_after.last_known_good.is_some(),
+            "last-known-good survives the invalidation of a stale preview"
+        );
+        let evidence = preview_sync_evidence_records(&ledger, PROJECT, TASK).expect("evidence");
+        assert_eq!(
+            evidence.last().expect("last").truth,
+            "INVALIDATED",
+            "the stale candidate records its invalidation truthfully"
+        );
+
+        // Case 2: a FAILED_CANDIDATE is bound to the lost emulator too.
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        observe_to_validating(&ledger);
+        record_device_observation(
+            &ledger,
+            PROJECT,
+            TASK,
+            &DeviceObservation::FailedCandidate,
+            1_020,
+        )
+        .expect("failed candidate");
+        invalidate_on_device_loss(
+            &ledger,
+            PROJECT,
+            TASK,
+            &session.emulator_session_id,
+            "emulator lost after the candidate failed",
+            1_026,
+        )
+        .expect("device loss invalidates the failed bound preview (TA §73.4; build spec §77.3)");
+        let failed_after = preview_session(&ledger, PROJECT, TASK)
+            .expect("session")
+            .expect("exists");
+        assert_eq!(failed_after.stage, "INVALIDATED");
+        assert_eq!(
+            failed_after.invalidated_reason.as_deref(),
+            Some("emulator lost after the candidate failed")
+        );
+
+        // The invalidated stage stays restartable: a new candidate starts once
+        // a new managed emulator session is live (TA §73.7).
+        record_managed_device_session(
+            &ledger,
+            &ManagedDeviceSession {
+                project_id: PROJECT.to_owned(),
+                device_id: "emulator-1".to_owned(),
+                emulator_session_id: "emulator-session-2".to_owned(),
+                api_level: 34,
+                started_at: 1_030,
+                ended_at: None,
+            },
+        )
+        .expect("a new managed emulator session");
+        let restarted = start_at(&ledger, PROJECT, &start_payload("preview-rev-2"), 1_032)
+            .expect("a new candidate starts after INVALIDATED");
+        assert_eq!(restarted["preview"]["previewRevisionId"], "preview-rev-2");
+        assert_eq!(restarted["preview"]["stage"], "REQUEST_AUTHORIZED");
     }
 
     #[test]
