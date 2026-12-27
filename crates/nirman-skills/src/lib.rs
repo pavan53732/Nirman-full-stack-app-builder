@@ -31,7 +31,7 @@
 //!
 //! [`SkillInvocationRecord`] pins the admitted version, links mediated tool
 //! calls and evidence, and records `invalidatedBy` when the environment
-//! fingerprint or project revision it was bound to changes.
+//! fingerprint, skill version, or project revision it was bound to changes.
 //!
 //! # Instructions are untrusted data
 //!
