@@ -29,7 +29,8 @@ fn main() {
         .expect("USERPROFILE")
         .join(".android")
         .join("avd");
-    let avd_name = std::env::var("NIRMAN_AVD_NAME").unwrap_or_else(|_| "Medium_Phone_API_37.0".into());
+    let avd_name =
+        std::env::var("NIRMAN_AVD_NAME").unwrap_or_else(|_| "Medium_Phone_API_37.0".into());
     let profile = AvdProfile {
         avd_name,
         ..AvdProfile::managed("android-37", "google_apis_playstore", "x86_64")

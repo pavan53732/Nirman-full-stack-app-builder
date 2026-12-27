@@ -881,7 +881,9 @@ fn a_skill_invocation_requires_a_recorded_matching_admitted_admission() {
         "admission-1 is committed, so the next allocation cannot repeat its number"
     );
     assert_eq!(
-        ledger.next_skill_invocation_id("p").expect("next invocation"),
+        ledger
+            .next_skill_invocation_id("p")
+            .expect("next invocation"),
         "invocation-000001"
     );
 }
@@ -1008,7 +1010,11 @@ fn a_skill_invocation_lifecycle_is_monotonic_and_idempotent() {
     let mut only_outcome = begin.clone();
     only_outcome["outcome"] = serde_json::json!("COMPLETED");
     assert!(matches!(
-        ledger.record_skill_invocation("p", &only_outcome, &skill_event("skill.invocation.completed")),
+        ledger.record_skill_invocation(
+            "p",
+            &only_outcome,
+            &skill_event("skill.invocation.completed")
+        ),
         Err(LedgerError::InvalidSkillRecord(_))
     ));
 
@@ -1031,7 +1037,11 @@ fn a_skill_invocation_lifecycle_is_monotonic_and_idempotent() {
     let mut changed_outcome = completed.clone();
     changed_outcome["outcome"] = serde_json::json!("FAILED");
     assert!(matches!(
-        ledger.record_skill_invocation("p", &changed_outcome, &skill_event("skill.invocation.completed")),
+        ledger.record_skill_invocation(
+            "p",
+            &changed_outcome,
+            &skill_event("skill.invocation.completed")
+        ),
         Err(LedgerError::InvalidSkillRecord(_))
     ));
     let stored = ledger.skill_invocations("p", "t").expect("invocations");

@@ -27,7 +27,9 @@ fn print<T: serde::Serialize>(label: &str, value: &T) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 7 {
-        eprintln!("usage: device_adapter_evidence <apk> <workspace> <serial> <package> <activity> <tap-x> <tap-y>");
+        eprintln!(
+            "usage: device_adapter_evidence <apk> <workspace> <serial> <package> <activity> <tap-x> <tap-y>"
+        );
         std::process::exit(64);
     }
     let apk = PathBuf::from(&args[0]);
@@ -54,11 +56,7 @@ fn main() {
         package.clone(),
     )
     .expect("adapter config");
-    let mut adapter = EmulatorDeviceAdapter::new(
-        StdProcessRunner,
-        Box::new(SystemClock),
-        config,
-    );
+    let mut adapter = EmulatorDeviceAdapter::new(StdProcessRunner, Box::new(SystemClock), config);
 
     let descriptor = DeviceDescriptor {
         device_id: serial.clone(),
@@ -84,18 +82,28 @@ fn main() {
     }
 
     let acquired = step!("acquire", adapter.acquire(descriptor));
-    println!("ACQUIRED device_id={} api={} abi={:?}", acquired.device_id, acquired.api_level, acquired.abi_family);
+    println!(
+        "ACQUIRED device_id={} api={} abi={:?}",
+        acquired.device_id, acquired.api_level, acquired.abi_family
+    );
     step!("prepare", adapter.prepare());
     step!("wait_ready", adapter.wait_ready(120_000));
     step!("install", adapter.install(&apk.to_string_lossy()));
     step!("launch", adapter.launch(&package, &activity));
     step!("capture_screenshot_before", adapter.capture_screenshot());
-    step!("capture_ui_hierarchy_before", adapter.capture_ui_hierarchy());
+    step!(
+        "capture_ui_hierarchy_before",
+        adapter.capture_ui_hierarchy()
+    );
     let tapped = step!(
         "interact_tap",
         adapter.interact(InteractionInput::Tap { x: tap_x, y: tap_y })
     );
-    println!("INTERACTED tap=({tap_x},{tap_y}) result={} surfaces={}", tapped.result, tapped.surfaces.len());
+    println!(
+        "INTERACTED tap=({tap_x},{tap_y}) result={} surfaces={}",
+        tapped.result,
+        tapped.surfaces.len()
+    );
     step!("capture_ui_hierarchy_after", adapter.capture_ui_hierarchy());
     step!("capture_screenshot_after", adapter.capture_screenshot());
     step!("release", adapter.release());

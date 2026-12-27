@@ -2017,7 +2017,7 @@ mod tests {
                 .continuation_triggers_for_project("p1")
                 .expect("list");
             assert_eq!(triggers, vec![record.clone()]);
-            assert_eq!(reopened.schema_version().expect("version"), 14);
+            assert_eq!(reopened.schema_version().expect("version"), 16);
         }
         let _ = std::fs::remove_file(&path);
     }

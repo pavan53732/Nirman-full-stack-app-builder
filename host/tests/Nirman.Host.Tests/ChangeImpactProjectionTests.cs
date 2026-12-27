@@ -196,9 +196,10 @@ public sealed class ChangeImpactProjectionTests
     [Fact]
     public void A_report_bound_to_another_transaction_or_revision_is_rejected()
     {
-        var otherTransaction = CompleteRecord()
+        var baseRecord = CompleteRecord().ReplaceLineEndings("\n");
+        var otherTransaction = baseRecord
             .Replace("\"transactionId\": \"tx-1\",\n    \"projectionStatus\"", "\"transactionId\": \"tx-9\",\n    \"projectionStatus\"", StringComparison.Ordinal);
-        var otherRevision = CompleteRecord()
+        var otherRevision = baseRecord
             .Replace("\"projectRevisionAfter\": \"rev-2\",\n    \"requirementIds\"", "\"projectRevisionAfter\": \"rev-9\",\n    \"requirementIds\"", StringComparison.Ordinal);
 
         var transactionView = ChangeImpactProjection.ReadRecord(otherTransaction);

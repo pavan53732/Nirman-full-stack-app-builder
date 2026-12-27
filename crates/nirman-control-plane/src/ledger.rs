@@ -1853,12 +1853,13 @@ impl Ledger {
                 incoming.admission_id
             )));
         }
-        let admission_json: serde_json::Value = serde_json::from_str(&admission_body).map_err(|error| {
-            LedgerError::InvalidSkillRecord(format!(
-                "stored admission `{}` is not JSON: {error}",
-                incoming.admission_id
-            ))
-        })?;
+        let admission_json: serde_json::Value =
+            serde_json::from_str(&admission_body).map_err(|error| {
+                LedgerError::InvalidSkillRecord(format!(
+                    "stored admission `{}` is not JSON: {error}",
+                    incoming.admission_id
+                ))
+            })?;
         let admission_object = Self::validate_skill_admission(&admission_json)?;
         let admission_value = |name: &str| {
             admission_object
@@ -1879,7 +1880,10 @@ impl Ledger {
             ("skillVersion", incoming.skill_version.as_str()),
             ("sessionId", incoming.session_id.as_str()),
             ("taskId", incoming.task_id.as_str()),
-            ("environmentFingerprint", incoming.environment_fingerprint.as_str()),
+            (
+                "environmentFingerprint",
+                incoming.environment_fingerprint.as_str(),
+            ),
         ] {
             let pinned = admission_value(name);
             if pinned != actual {
@@ -1938,12 +1942,13 @@ impl Ledger {
                 incoming.invocation_id
             )));
         }
-        let existing_json: serde_json::Value = serde_json::from_str(&stored_body).map_err(|error| {
-            LedgerError::InvalidSkillRecord(format!(
-                "stored invocation `{}` is not JSON: {error}",
-                incoming.invocation_id
-            ))
-        })?;
+        let existing_json: serde_json::Value =
+            serde_json::from_str(&stored_body).map_err(|error| {
+                LedgerError::InvalidSkillRecord(format!(
+                    "stored invocation `{}` is not JSON: {error}",
+                    incoming.invocation_id
+                ))
+            })?;
         let existing = Self::skill_invocation_parts(&existing_json).map_err(|error| {
             LedgerError::InvalidSkillRecord(format!(
                 "stored invocation `{}` is not a valid SkillInvocationRecord: {error}",
@@ -1951,15 +1956,51 @@ impl Ledger {
             ))
         })?;
         for (name, stored_value, incoming_value) in [
-            ("admissionId", existing.admission_id.as_str(), incoming.admission_id.as_str()),
-            ("skillId", existing.skill_id.as_str(), incoming.skill_id.as_str()),
-            ("skillVersion", existing.skill_version.as_str(), incoming.skill_version.as_str()),
-            ("sessionId", existing.session_id.as_str(), incoming.session_id.as_str()),
-            ("taskId", existing.task_id.as_str(), incoming.task_id.as_str()),
-            ("workerId", existing.worker_id.as_str(), incoming.worker_id.as_str()),
-            ("projectRevision", existing.project_revision.as_str(), incoming.project_revision.as_str()),
-            ("environmentFingerprint", existing.environment_fingerprint.as_str(), incoming.environment_fingerprint.as_str()),
-            ("startedAt", existing.started_at.as_str(), incoming.started_at.as_str()),
+            (
+                "admissionId",
+                existing.admission_id.as_str(),
+                incoming.admission_id.as_str(),
+            ),
+            (
+                "skillId",
+                existing.skill_id.as_str(),
+                incoming.skill_id.as_str(),
+            ),
+            (
+                "skillVersion",
+                existing.skill_version.as_str(),
+                incoming.skill_version.as_str(),
+            ),
+            (
+                "sessionId",
+                existing.session_id.as_str(),
+                incoming.session_id.as_str(),
+            ),
+            (
+                "taskId",
+                existing.task_id.as_str(),
+                incoming.task_id.as_str(),
+            ),
+            (
+                "workerId",
+                existing.worker_id.as_str(),
+                incoming.worker_id.as_str(),
+            ),
+            (
+                "projectRevision",
+                existing.project_revision.as_str(),
+                incoming.project_revision.as_str(),
+            ),
+            (
+                "environmentFingerprint",
+                existing.environment_fingerprint.as_str(),
+                incoming.environment_fingerprint.as_str(),
+            ),
+            (
+                "startedAt",
+                existing.started_at.as_str(),
+                incoming.started_at.as_str(),
+            ),
         ] {
             if stored_value != incoming_value {
                 return Err(LedgerError::InvalidSkillRecord(format!(
@@ -2335,8 +2376,10 @@ impl Ledger {
                 "a SkillInvocationRecord must be a JSON object".to_owned(),
             ));
         };
-        let required = |name: &str| Self::skill_record_required(object, name, "SkillInvocationRecord");
-        let optional = |name: &str| Self::skill_record_optional(object, name, "SkillInvocationRecord");
+        let required =
+            |name: &str| Self::skill_record_required(object, name, "SkillInvocationRecord");
+        let optional =
+            |name: &str| Self::skill_record_optional(object, name, "SkillInvocationRecord");
         let outcome = optional("outcome")?;
         if let Some(token) = &outcome {
             if !INVOCATION_OUTCOMES.contains(&token.as_str()) {
