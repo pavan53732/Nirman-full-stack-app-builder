@@ -1,4 +1,4 @@
-//! Skill admission and invocation gate (AGENTS.md §5, BS §73, §79.7, TA §19.1).
+//! Skill admission and invocation gate (BS §73, §79.7, TA §19.1).
 //!
 //! Every skill invocation routes through [`nirman_skills::SkillSelector::select`]
 //! against the active [`SkillLedger`] and [`EnvironmentCapabilityRecord`],
@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use nirman_control_plane::{Ledger, LedgerError};
+use nirman_control_plane::{Ledger, LedgerError, SkillEvent};
 use nirman_skills::{
     EnvironmentCapabilityRecord, PolicyOutcome, SkillAdmission, SkillInvocationError,
     SkillInvocationRecord, SkillLedger, SkillLedgerError, SkillRegistryError,
@@ -109,40 +109,42 @@ pub fn admit_and_invoke_skill(
     skill_id: &str,
     now_iso: &str,
 ) -> Result<AdmittedSkillInvocation, SkillGateError> {
-    let admission_id = skill_ledger.next_admission_id();
+    let admission_id = ledger.next_skill_admission_id(project_id)?;
     let request = SkillSelectionRequest::new(&admission_id, skill_id, session_id, task_id, now_iso)
         .with_policy(format!("policy-{admission_id}"), PolicyOutcome::Allow)
         .with_granted_permissions(parent_granted_permissions.iter().cloned());
 
     let admission = SkillSelector::select(registry, skill_ledger, environment, &request);
-    skill_ledger.record_admission(admission.clone())?;
-    // The decision is durable in the SQLite execution ledger as well as the
-    // skill ledger (TA §19.1, §57.5): a skill with no ADMITTED admission for
-    // the current environment fingerprint cannot be invoked after a restart.
+    // The SQLite execution ledger is the sole authoritative durable store of
+    // the decision (TA §19.1, §57.5): the `skill_admissions` row and its
+    // `skill.admission.decided` event commit in one transaction. The JSON
+    // `SkillLedger` is only a derived projection and is updated after that
+    // commit succeeds, so a failed write leaves no phantom projection entry
+    // and a durable row never exists without its event.
     ledger.record_skill_admission(
         project_id,
         &serde_json::to_value(&admission).map_err(|error| {
             SkillGateError::Ledger(LedgerError::InvalidSkillRecord(error.to_string()))
         })?,
+        &SkillEvent {
+            event_type: "skill.admission.decided",
+            task_id: Some(task_id),
+            payload: json!({
+                "admissionId": admission.admission_id,
+                "skillId": admission.skill_id,
+                "skillVersion": admission.skill_version,
+                "sessionId": admission.session_id,
+                "taskId": admission.task_id,
+                "decision": admission.decision.as_str(),
+                "decisionReason": admission.decision_reason,
+                "scanStatus": admission.scan_status,
+                "trustStatus": admission.trust_status,
+                "environmentFingerprint": admission.environment_fingerprint,
+                "decidedAt": admission.decided_at,
+            }),
+        },
     )?;
-    ledger.record_event(
-        project_id,
-        "skill.admission.decided",
-        Some(task_id),
-        json!({
-            "admissionId": admission.admission_id,
-            "skillId": admission.skill_id,
-            "skillVersion": admission.skill_version,
-            "sessionId": admission.session_id,
-            "taskId": admission.task_id,
-            "decision": admission.decision.as_str(),
-            "decisionReason": admission.decision_reason,
-            "scanStatus": admission.scan_status,
-            "trustStatus": admission.trust_status,
-            "environmentFingerprint": admission.environment_fingerprint,
-            "decidedAt": admission.decided_at,
-        }),
-    )?;
+    skill_ledger.record_admission(admission.clone())?;
 
     if !admission.is_admitted() {
         return Err(SkillGateError::Denied(admission));
@@ -153,7 +155,7 @@ pub fn admit_and_invoke_skill(
         .ok_or_else(|| SkillGateError::Denied(admission.clone()))?;
     let instructions = skill.read_instructions()?;
 
-    let invocation_id = skill_ledger.next_invocation_id();
+    let invocation_id = ledger.next_skill_invocation_id(project_id)?;
     let invocation = SkillInvocationRecord::begin(
         invocation_id,
         &admission,
@@ -162,34 +164,56 @@ pub fn admit_and_invoke_skill(
         None,
         now_iso,
     )?;
-    skill_ledger.record_invocation(invocation.clone())?;
+    // The authoritative `skill_invocation_records` row and its `skill.invoked`
+    // event commit in one SQLite transaction before the JSON projection is
+    // updated (TA §19.1, §57.5).
     ledger.record_skill_invocation(
         project_id,
         &serde_json::to_value(&invocation).map_err(|error| {
             SkillGateError::Ledger(LedgerError::InvalidSkillRecord(error.to_string()))
         })?,
+        &SkillEvent {
+            event_type: "skill.invoked",
+            task_id: Some(task_id),
+            payload: json!({
+                "invocationId": invocation.invocation_id,
+                "admissionId": invocation.admission_id,
+                "skillId": invocation.skill_id,
+                "skillVersion": invocation.skill_version,
+                "workerId": invocation.worker_id,
+                "projectRevision": invocation.project_revision,
+                "environmentFingerprint": invocation.environment_fingerprint,
+                "startedAt": invocation.started_at,
+            }),
+        },
     )?;
-    ledger.record_event(
-        project_id,
-        "skill.invoked",
-        Some(task_id),
-        json!({
-            "invocationId": invocation.invocation_id,
-            "admissionId": invocation.admission_id,
-            "skillId": invocation.skill_id,
-            "skillVersion": invocation.skill_version,
-            "workerId": invocation.worker_id,
-            "projectRevision": invocation.project_revision,
-            "environmentFingerprint": invocation.environment_fingerprint,
-            "startedAt": invocation.started_at,
-        }),
-    )?;
+    skill_ledger.record_invocation(invocation.clone())?;
 
     Ok(AdmittedSkillInvocation {
         admission,
         invocation,
         instructions,
     })
+}
+
+/// Invalidate every pending skill invocation of one task through the
+/// authoritative path (TA §19.1).
+///
+/// The SQLite ledger decides: [`Ledger::invalidate_skill_invocations`] updates
+/// only pending `skill_invocation_records` rows and appends its
+/// `skill.invocations.invalidated` event in one transaction. The JSON
+/// [`SkillLedger`] is a derived projection and is only mirrored after the
+/// authoritative commit succeeds, so a failed invalidation changes nothing.
+pub fn invalidate_task_skill_invocations(
+    ledger: &Ledger,
+    projection: &mut SkillLedger,
+    project_id: &str,
+    task_id: &str,
+    cause: &str,
+) -> Result<usize, SkillGateError> {
+    let invalidated = ledger.invalidate_skill_invocations(project_id, task_id, cause)?;
+    projection.project_invalidation(task_id, cause);
+    Ok(invalidated)
 }
 
 #[cfg(test)]

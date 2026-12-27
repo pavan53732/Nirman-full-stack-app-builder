@@ -699,11 +699,38 @@ impl SkillLedger {
         &self.invocations
     }
 
+    /// Mirrors an authoritative invalidation into this derived projection,
+    /// marking every pending invocation of `task_id` as invalidated by
+    /// `cause` and returning how many were marked.
+    ///
+    /// This is not an authority. The durable authority is the SQLite
+    /// `skill_invocation_records` table, whose pending rows are invalidated by
+    /// `Ledger::invalidate_skill_invocations` (TA §19.1, §57.5); production
+    /// code calls this only after that commit succeeds.
+    pub fn project_invalidation(&mut self, task_id: &str, cause: &str) -> usize {
+        let mut invalidated = 0;
+        for invocation in self.invocations.values_mut() {
+            if invocation.task_id != task_id
+                || invocation.invalidated_by.is_some()
+                || invocation.outcome.is_some()
+            {
+                continue;
+            }
+            invocation.invalidated_by = Some(cause.to_owned());
+            invalidated += 1;
+        }
+        invalidated
+    }
+
     /// Marks every live invocation bound to a changed environment
     /// fingerprint, skill version, or project revision as invalidated,
     /// returning the affected invocation ids (TA §19.1: an invocation is
     /// invalidated when the environment fingerprint, skill version, or project
     /// revision it was bound to changes).
+    ///
+    /// This is a derived-projection helper for the pure crate tests; the
+    /// durable authority is the SQLite ledger, and production invalidation
+    /// reaches this projection through [`Self::project_invalidation`].
     ///
     /// Passing `None` for an axis leaves it unchecked. `skill_versions` maps a
     /// skill id to the version the ledger currently resolves for it; a live
