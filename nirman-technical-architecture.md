@@ -6922,7 +6922,7 @@ Canonical schemas: `ChangeReportRecord`, `ChangeImpactReport`.
 
 > **Schema projection:** `ChangeReportRecord` is defined in `nirman-schemas.md` §1.74. Owner: BS §83.1.
 
-`projectRevisionAfter` is the authoritative committed project revision represented by this `ChangeReportRecord`; it is taken from the committed `ConstructionTransaction` and must equal the nested report's `projectRevisionAfter`. `status` is the authoritative lifecycle state of the reporting unit.
+`projectId` is the owning project. `projectRevisionBefore` is copied from the committed `ConstructionTransaction` and must equal the nested report's `projectRevisionBefore`. `projectRevisionAfter` is the authoritative committed project revision represented by this `ChangeReportRecord`; it is taken from the committed `ConstructionTransaction` and must equal the nested report's `projectRevisionAfter`. `status` is the authoritative lifecycle state of the reporting unit.
 
 > **Schema projection:** `ChangeImpactReport` is defined in `nirman-schemas.md` §1.75. Owner: BS §83.1.
 

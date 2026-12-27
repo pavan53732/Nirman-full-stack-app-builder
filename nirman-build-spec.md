@@ -7805,7 +7805,7 @@ One canonical object model governs change intelligence:
 
 > **Schema projection:** `ChangeReportRecord` is defined in `nirman-schemas.md` §1.74. Owner: BS §83.1.
 
-`projectRevisionAfter` is the authoritative committed project revision represented by this `ChangeReportRecord`; it equals the owning `ConstructionTransaction`'s committed revision and the nested report's `projectRevisionAfter`. `ChangeImpactReport` is the COMPLETE immutable projection.
+`projectId` names the owning project. `projectRevisionBefore` is the owning `ConstructionTransaction`'s base revision, recorded on the reporting unit so a report can be read without reopening its transaction; it equals the nested report's `projectRevisionBefore`. `projectRevisionAfter` is the authoritative committed project revision represented by this `ChangeReportRecord`; it equals the owning `ConstructionTransaction`'s committed revision and the nested report's `projectRevisionAfter`. `ChangeImpactReport` is the COMPLETE immutable projection.
 
 Clarification of commit and projection lifecycle:
 ```text

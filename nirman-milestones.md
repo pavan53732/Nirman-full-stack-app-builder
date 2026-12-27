@@ -1949,7 +1949,7 @@ Implements `CONTRACT.RUNTIME.CHANGE_INTELLIGENCE`.
 Deliver:
 
 - atomic reporting unit definition: MutationReportUnit = committed ConstructionTransaction
-- ChangeReportRecord schema (with recordId, transactionId, projectRevisionAfter — the authoritative committed project revision represented by the record — status, report, failureDiagnostics, createdAt, updatedAt)
+- ChangeReportRecord schema (with recordId, transactionId, projectId, projectRevisionBefore, projectRevisionAfter — the authoritative committed project revision represented by the record — status, report, failureDiagnostics, createdAt, updatedAt)
 - ChangeImpactReport schema (with reportId, projectionStatus — immutable and informational; ChangeReportRecord.status is the authoritative lifecycle state — requirementIds, causeType and causeId as the typed causal source from which why is projected, runtimeEffects, recommendationSource, recommendationBasis, requiredAuthority, generatedAt, projectionVersion)
 - field provenance for every field
 - deterministic source precedence (ConstructionTransaction > ImpactAnalysis > ValidationResult > PreviewRevision > EvidenceAuthority > RecoveryAuthority)

@@ -1764,6 +1764,8 @@ ConversationAttachment
 ChangeReportRecord
 - recordId
 - transactionId
+- projectId
+- projectRevisionBefore
 - projectRevisionAfter
 - status: INCOMPLETE | COMPLETE | UNRESOLVED
 - report: ChangeImpactReport | null
