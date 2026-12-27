@@ -3283,9 +3283,9 @@ fn ledger_ui_error(error: &LedgerError) -> (UIErrorCode, bool) {
         LedgerError::ConversationStaleDecision { .. }
         | LedgerError::ConversationRevisionConflict { .. }
         | LedgerError::StaleTaskRevision { .. } => (UIErrorCode::StaleProjection, false),
-        LedgerError::InvalidBuildGate(_) | LedgerError::InvalidValidationPlan(_) => {
-            (UIErrorCode::InvalidPayload, false)
-        }
+        LedgerError::InvalidBuildGate(_)
+        | LedgerError::InvalidValidationPlan(_)
+        | LedgerError::InvalidSkillRecord(_) => (UIErrorCode::InvalidPayload, false),
         LedgerError::Sqlite(_) => (UIErrorCode::Internal, true),
     }
 }

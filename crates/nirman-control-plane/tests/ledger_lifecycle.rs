@@ -217,8 +217,10 @@ fn the_ledger_schema_is_versioned() {
     // the durable approval request; v11 adds terminal sessions and sequenced
     // terminal output; v12 adds durable revision-bound build_gate_records
     // (TA §84.2); v13 adds durable declared validation_plans (schema §2.49,
-    // TA §58.9). Migrations are additive; no earlier version is rewritten.
-    assert_eq!(ledger.schema_version().expect("version"), 13);
+    // TA §58.9); v14 adds durable skill_admissions and skill_invocation_records
+    // (TA §19.1, §57.5, milestone M119). Migrations are additive; no earlier
+    // version is rewritten.
+    assert_eq!(ledger.schema_version().expect("version"), 14);
 }
 /// A checkpoint record as the workspace writes it.
 fn checkpoint_body(id: &str, revision: &str, retention: &str) -> serde_json::Value {
@@ -649,6 +651,99 @@ fn validation_plans_survive_a_restart_and_invalidate_by_revision() {
         ledger.list_validation_plans("p", "t", None).expect("list"),
         vec![plan("plan-2", "rev-2")],
         "only the invalidated revision leaves the active plans"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `skill_admissions` and `skill_invocation_records` are durable ledger rows
+/// (TA §19.1, §57.5; milestone M119): an admission decision is immutable, an
+/// invocation survives a restart with its pinned identity, and invalidation
+/// names the bound identity that changed.
+#[test]
+fn skill_admission_and_invocation_records_are_durable_and_immutable() {
+    let path = temp_db("skill-records");
+    let _ = std::fs::remove_file(&path);
+    let ledger = Ledger::open(&path).expect("ledger");
+    ledger
+        .create_task("p", "t", "invoke a skill")
+        .expect("task");
+
+    let admission = serde_json::json!({
+        "admissionId": "admission-1",
+        "skillId": "demo-skill",
+        "skillVersion": "1.0.0",
+        "sessionId": "session-1",
+        "taskId": "t",
+        "environmentFingerprint": "fp-1",
+        "environmentCapabilityRecordId": "env-1",
+        "requiredCapabilities": ["HOST_TOOL_OBSERVATION"],
+        "capabilityResolution": { "HOST_TOOL_OBSERVATION": "AVAILABLE" },
+        "decision": "ADMITTED",
+        "decisionReason": "every requirement is satisfied",
+        "scanStatus": "SCAN_COMPLETED",
+        "trustStatus": "TRUST_ADMITTED",
+        "policyDecisionId": "policy-1",
+        "decidedAt": "2026-12-26T00:00:00Z"
+    });
+    ledger
+        .record_skill_admission("p", &admission)
+        .expect("admission");
+
+    // An admission decision is immutable: re-recording it is refused, so a
+    // skill recorded as NOT_INVOCABLE or BLOCKED can never be rewritten as
+    // ADMITTED (TA §19.1).
+    let mut rewritten = admission.clone();
+    rewritten["decision"] = serde_json::json!("BLOCKED");
+    assert!(matches!(
+        ledger.record_skill_admission("p", &rewritten),
+        Err(LedgerError::InvalidSkillRecord(_))
+    ));
+
+    let invocation = serde_json::json!({
+        "invocationId": "invocation-1",
+        "admissionId": "admission-1",
+        "skillId": "demo-skill",
+        "skillVersion": "1.0.0",
+        "sessionId": "session-1",
+        "taskId": "t",
+        "workerId": "worker-1",
+        "projectRevision": "rev-1",
+        "environmentFingerprint": "fp-1",
+        "inputRef": null,
+        "outputRef": null,
+        "toolCallIds": [],
+        "evidenceIds": [],
+        "outcome": null,
+        "invalidatedBy": null,
+        "startedAt": "2026-12-26T00:00:01Z",
+        "completedAt": null
+    });
+    ledger
+        .record_skill_invocation("p", &invocation)
+        .expect("invocation");
+
+    let reopened = Ledger::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.skill_admissions("p", "t").expect("admissions"),
+        vec![admission]
+    );
+    assert_eq!(
+        reopened.skill_invocations("p", "t").expect("invocations"),
+        vec![invocation]
+    );
+
+    let invalidated = reopened
+        .invalidate_skill_invocations("p", "t", "SKILL_VERSION_CHANGED")
+        .expect("invalidate");
+    assert_eq!(invalidated, 1);
+    let records = reopened.skill_invocations("p", "t").expect("invocations");
+    assert_eq!(records[0]["invalidatedBy"], "SKILL_VERSION_CHANGED");
+    assert_eq!(
+        reopened
+            .invalidate_skill_invocations("p", "t", "SKILL_VERSION_CHANGED")
+            .expect("second invalidation"),
+        0,
+        "an invalidated invocation is not invalidated twice"
     );
     let _ = std::fs::remove_file(&path);
 }

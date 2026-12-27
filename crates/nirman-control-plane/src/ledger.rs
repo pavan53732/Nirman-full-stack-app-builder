@@ -467,6 +467,9 @@ pub enum LedgerError {
     InvalidBuildGate(String),
     /// A `ValidationPlan` failed validation or had a malformed stored field.
     InvalidValidationPlan(String),
+    /// A skill admission or invocation record is malformed, or re-records an
+    /// immutable identity (TA §19.1, §57.5).
+    InvalidSkillRecord(String),
 }
 
 impl std::fmt::Display for LedgerError {
@@ -749,6 +752,7 @@ impl std::fmt::Display for LedgerError {
             Self::InvalidValidationPlan(reason) => {
                 write!(f, "invalid validation plan: {reason}")
             }
+            Self::InvalidSkillRecord(reason) => write!(f, "invalid skill record: {reason}"),
         }
     }
 }
@@ -1501,8 +1505,273 @@ impl Ledger {
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
             params![now_epoch() as i64],
         )?;
+        // Schema version 14 (additive; milestone M119): the durable skill
+        // admission and invocation records of TA §19.1 that TA §57.5 lists
+        // among the ledger tables. A `SkillAdmission` (schemas §2.15) is
+        // written before any instruction body loads, and a
+        // `SkillInvocationRecord` (schemas §2.16) pins the admitted version,
+        // worker, project revision, and environment fingerprint for the
+        // session. No earlier table or column is rewritten.
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS skill_admissions (
+                admission_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                skill_id TEXT NOT NULL,
+                skill_version TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                environment_fingerprint TEXT NOT NULL,
+                environment_capability_record_id TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                decision_reason TEXT NOT NULL,
+                scan_status TEXT NOT NULL,
+                trust_status TEXT NOT NULL,
+                policy_decision_id TEXT NOT NULL,
+                decided_at TEXT NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS skill_admissions_by_task
+                ON skill_admissions(project_id, task_id, decided_at);
+            CREATE TABLE IF NOT EXISTS skill_invocation_records (
+                invocation_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                admission_id TEXT NOT NULL,
+                skill_id TEXT NOT NULL,
+                skill_version TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                worker_id TEXT NOT NULL,
+                project_revision TEXT NOT NULL,
+                environment_fingerprint TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                invalidated_by TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS skill_invocation_records_by_task
+                ON skill_invocation_records(project_id, task_id, started_at);
+            CREATE INDEX IF NOT EXISTS skill_invocation_records_by_admission
+                ON skill_invocation_records(admission_id);
+            "#,
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
+            params![now_epoch() as i64],
+        )?;
         migration.commit()?;
         Ok(())
+    }
+
+    /// Persist one canonical `SkillAdmission` (`nirman-schemas.md` §2.15, TA §19.1)
+    /// as a durable `skill_admissions` row (TA §57.5).
+    ///
+    /// `record` is the serialized admission. An admission decision is immutable:
+    /// a second write for the same `admissionId` is refused, so a skill recorded
+    /// as `NOT_INVOCABLE` or `BLOCKED` can never be rewritten as `ADMITTED`.
+    pub fn record_skill_admission(
+        &self,
+        project_id: &str,
+        record: &serde_json::Value,
+    ) -> Result<(), LedgerError> {
+        let field = |name: &str| {
+            record
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    LedgerError::InvalidSkillRecord(format!("the admission has no `{name}`"))
+                })
+        };
+        let admission_id = field("admissionId")?;
+        let connection = self.connection.lock().expect("ledger mutex");
+        let recorded: Option<String> = connection
+            .query_row(
+                "SELECT admission_id FROM skill_admissions WHERE admission_id = ?1",
+                params![admission_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if recorded.is_some() {
+            return Err(LedgerError::InvalidSkillRecord(format!(
+                "admission `{admission_id}` is already recorded; an admission decision is immutable"
+            )));
+        }
+        connection.execute(
+            "INSERT INTO skill_admissions
+             (admission_id, project_id, skill_id, skill_version, session_id, task_id,
+              environment_fingerprint, environment_capability_record_id, decision,
+              decision_reason, scan_status, trust_status, policy_decision_id, decided_at, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                admission_id,
+                project_id,
+                field("skillId")?,
+                field("skillVersion")?,
+                field("sessionId")?,
+                field("taskId")?,
+                field("environmentFingerprint")?,
+                field("environmentCapabilityRecordId")?,
+                field("decision")?,
+                field("decisionReason")?,
+                field("scanStatus")?,
+                field("trustStatus")?,
+                field("policyDecisionId")?,
+                field("decidedAt")?,
+                record.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The durable `SkillAdmission` records of one task, oldest first.
+    pub fn skill_admissions(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<serde_json::Value>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let mut statement = connection.prepare(
+            "SELECT body FROM skill_admissions
+             WHERE project_id = ?1 AND task_id = ?2 ORDER BY decided_at, admission_id",
+        )?;
+        let rows =
+            statement.query_map(params![project_id, task_id], |row| row.get::<_, String>(0))?;
+        let mut records = Vec::new();
+        for body in rows {
+            let body = body?;
+            records.push(serde_json::from_str(&body).map_err(|error| {
+                LedgerError::InvalidSkillRecord(format!("a stored admission is not JSON: {error}"))
+            })?);
+        }
+        Ok(records)
+    }
+
+    /// Persist one canonical `SkillInvocationRecord` (`nirman-schemas.md` §2.16,
+    /// TA §19.1) as a durable `skill_invocation_records` row (TA §57.5).
+    ///
+    /// Re-recording an `invocationId` refreshes the outcome, completion instant,
+    /// and invalidation cause, because an invocation is written in flight and
+    /// completed later; the pinning identity it was begun with is not rewritable
+    /// through this call.
+    pub fn record_skill_invocation(
+        &self,
+        project_id: &str,
+        record: &serde_json::Value,
+    ) -> Result<(), LedgerError> {
+        let field = |name: &str| {
+            record
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    LedgerError::InvalidSkillRecord(format!("the invocation has no `{name}`"))
+                })
+        };
+        let optional = |name: &str| {
+            record
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let connection = self.connection.lock().expect("ledger mutex");
+        connection.execute(
+            "INSERT INTO skill_invocation_records
+             (invocation_id, project_id, admission_id, skill_id, skill_version, session_id,
+              task_id, worker_id, project_revision, environment_fingerprint, outcome,
+              invalidated_by, started_at, completed_at, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(invocation_id) DO UPDATE SET
+               outcome = excluded.outcome,
+               invalidated_by = excluded.invalidated_by,
+               completed_at = excluded.completed_at,
+               body = excluded.body",
+            params![
+                field("invocationId")?,
+                project_id,
+                field("admissionId")?,
+                field("skillId")?,
+                field("skillVersion")?,
+                field("sessionId")?,
+                field("taskId")?,
+                field("workerId")?,
+                field("projectRevision")?,
+                field("environmentFingerprint")?,
+                optional("outcome"),
+                optional("invalidatedBy"),
+                field("startedAt")?,
+                optional("completedAt"),
+                record.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The durable `SkillInvocationRecord` records of one task, oldest first.
+    pub fn skill_invocations(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<serde_json::Value>, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let mut statement = connection.prepare(
+            "SELECT body FROM skill_invocation_records
+             WHERE project_id = ?1 AND task_id = ?2 ORDER BY started_at, invocation_id",
+        )?;
+        let rows =
+            statement.query_map(params![project_id, task_id], |row| row.get::<_, String>(0))?;
+        let mut records = Vec::new();
+        for body in rows {
+            let body = body?;
+            records.push(serde_json::from_str(&body).map_err(|error| {
+                LedgerError::InvalidSkillRecord(format!("a stored invocation is not JSON: {error}"))
+            })?);
+        }
+        Ok(records)
+    }
+
+    /// Invalidate every still-valid `SkillInvocationRecord` of one task, naming
+    /// the bound identity that changed (TA §19.1: an invocation is invalidated
+    /// when the environment fingerprint, skill version, or project revision it
+    /// was bound to changes). Returns how many invocations were invalidated.
+    pub fn invalidate_skill_invocations(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        cause: &str,
+    ) -> Result<usize, LedgerError> {
+        let connection = self.connection.lock().expect("ledger mutex");
+        let pending: Vec<(String, String)> = {
+            let mut statement = connection.prepare(
+                "SELECT invocation_id, body FROM skill_invocation_records
+                 WHERE project_id = ?1 AND task_id = ?2 AND invalidated_by = ''",
+            )?;
+            let rows = statement.query_map(params![project_id, task_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (invocation_id, body) in &pending {
+            let mut record: serde_json::Value = serde_json::from_str(body).map_err(|error| {
+                LedgerError::InvalidSkillRecord(format!(
+                    "invocation `{invocation_id}` is not JSON: {error}"
+                ))
+            })?;
+            if let Some(object) = record.as_object_mut() {
+                object.insert(
+                    "invalidatedBy".to_owned(),
+                    serde_json::Value::String(cause.to_owned()),
+                );
+            }
+            connection.execute(
+                "UPDATE skill_invocation_records SET invalidated_by = ?2, body = ?3
+                 WHERE invocation_id = ?1",
+                params![invocation_id, cause, record.to_string()],
+            )?;
+        }
+        Ok(pending.len())
     }
 
     /// The applied schema version.

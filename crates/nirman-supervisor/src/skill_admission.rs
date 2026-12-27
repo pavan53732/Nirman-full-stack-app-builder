@@ -116,6 +116,15 @@ pub fn admit_and_invoke_skill(
 
     let admission = SkillSelector::select(registry, skill_ledger, environment, &request);
     skill_ledger.record_admission(admission.clone())?;
+    // The decision is durable in the SQLite execution ledger as well as the
+    // skill ledger (TA §19.1, §57.5): a skill with no ADMITTED admission for
+    // the current environment fingerprint cannot be invoked after a restart.
+    ledger.record_skill_admission(
+        project_id,
+        &serde_json::to_value(&admission).map_err(|error| {
+            SkillGateError::Ledger(LedgerError::InvalidSkillRecord(error.to_string()))
+        })?,
+    )?;
     ledger.record_event(
         project_id,
         "skill.admission.decided",
@@ -154,6 +163,12 @@ pub fn admit_and_invoke_skill(
         now_iso,
     )?;
     skill_ledger.record_invocation(invocation.clone())?;
+    ledger.record_skill_invocation(
+        project_id,
+        &serde_json::to_value(&invocation).map_err(|error| {
+            SkillGateError::Ledger(LedgerError::InvalidSkillRecord(error.to_string()))
+        })?,
+    )?;
     ledger.record_event(
         project_id,
         "skill.invoked",
@@ -314,6 +329,22 @@ mod tests {
                     && e.payload["decision"] == "NOT_INVOCABLE")
         );
         assert!(!events.iter().any(|e| e.event_type == "skill.invoked"));
+
+        // The refused decision is a durable `skill_admissions` row, and no
+        // `skill_invocation_records` row exists for it (TA §19.1, §57.5).
+        let admissions = fixture
+            .ledger
+            .skill_admissions("proj-1", "task-1")
+            .expect("admissions");
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0]["decision"], "NOT_INVOCABLE");
+        assert!(
+            fixture
+                .ledger
+                .skill_invocations("proj-1", "task-1")
+                .expect("invocations")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -383,6 +414,26 @@ mod tests {
         assert_eq!(handle.admission.decision, AdmissionDecision::Admitted);
         assert_eq!(handle.invocation.skill_id, "demo-skill");
         assert!(handle.instructions.as_str().contains("Demo Skill"));
+
+        // Both records are durable ledger rows, not only events (TA §19.1).
+        let admissions = fixture
+            .ledger
+            .skill_admissions("proj-1", "task-1")
+            .expect("admissions");
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0]["admissionId"], handle.admission.admission_id);
+        assert_eq!(admissions[0]["decision"], "ADMITTED");
+        let invocations = fixture
+            .ledger
+            .skill_invocations("proj-1", "task-1")
+            .expect("invocations");
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(
+            invocations[0]["invocationId"],
+            handle.invocation.invocation_id
+        );
+        assert_eq!(invocations[0]["skillVersion"], "1.0.0");
+        assert_eq!(invocations[0]["projectRevision"], "rev-1");
 
         let events = fixture.ledger.events_after("proj-1", 0).expect("events");
         assert!(
