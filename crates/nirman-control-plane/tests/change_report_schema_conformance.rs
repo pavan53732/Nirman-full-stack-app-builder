@@ -30,9 +30,7 @@ fn documented_fields() -> Vec<String> {
     let opening = "```text\nChangeReportRecord\n";
     let start = text
         .find(opening)
-        .unwrap_or_else(|| {
-            panic!("nirman-schemas.md has no `ChangeReportRecord` field block")
-        })
+        .unwrap_or_else(|| panic!("nirman-schemas.md has no `ChangeReportRecord` field block"))
         + opening.len();
     let body = &text[start..];
     let end = body
