@@ -29,6 +29,7 @@ pub const CRATE: &str = "nirman-control-plane";
 pub mod approval_store;
 pub mod capacity;
 pub mod checkpoint;
+pub mod continuation;
 pub mod continuity;
 pub mod conversation;
 pub mod coordination;
@@ -38,6 +39,7 @@ pub mod recovery;
 pub mod runtime;
 pub mod scheduler;
 pub mod session;
+pub mod specialist_gates;
 pub mod strategy_history;
 pub mod task_graph;
 pub mod worker_lease;
@@ -51,6 +53,13 @@ pub use approval_store::{
 };
 pub use capacity::{LaunchReservation, LaunchReservationRequest, WorkerLaunchCapacity};
 pub use checkpoint::{CheckpointManager, FileCheckpoint, TaskCheckpoint};
+pub use continuation::{
+    ContinuationAttempt, ContinuationBasis, ContinuationDefect, ContinuationError,
+    ContinuationGate, ContinuationRequest, ContinuationSource, ContinuationSubject,
+    ContinuationTrigger, ContinuationTriggerRecord, ContinuationTriggerStatus, ProjectCheckPolicy,
+    PromotionScope, ScheduledContinuationAction, continuation_trigger_id, scheduled_actions,
+    scheduled_checks, validate_continuation_request,
+};
 pub use continuity::{
     AggregateContinuityState, BackgroundContinuityRecord, ContinuityDimensions,
     DeviceAvailabilityState, HostState, LeaseState, ProviderAvailabilityState, ReconciliationState,
@@ -81,6 +90,11 @@ pub use scheduler::TaskScheduler;
 pub use session::{
     SessionReducer, SessionTransitionProposal, TaskTransition, TransitionActor, TransitionFence,
     TransitionProposal,
+};
+pub use specialist_gates::{
+    SpecialistGate, SpecialistGateDefect, SpecialistGateError, SpecialistHandoff,
+    SpecialistHandoffRecord, SpecialistReconciliation, SpecialistReconciliationRequest,
+    validate_specialist_handoff,
 };
 pub use strategy_history::{
     ContinuationDecision, RecoveryAttempt, RecoveryOutcome, StrategyHistory,

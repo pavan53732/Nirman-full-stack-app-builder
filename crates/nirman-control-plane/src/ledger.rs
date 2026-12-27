@@ -1602,6 +1602,50 @@ impl Ledger {
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
             params![now_epoch() as i64],
         )?;
+        // Schema version 15: durable continuation triggers and specialist
+        // gate handoffs (BS §27.11; TA §76.1, §76.3; milestone M110). A
+        // trigger row records that a durable event scheduled the next
+        // authorized action, and the handoff row records a specialist's
+        // typed recommendation reconciled against one shared contract. Neither
+        // row carries authority of its own.
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS continuation_triggers (
+                trigger_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                task_id TEXT,
+                trigger_kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source_event_sequence INTEGER NOT NULL,
+                project_revision INTEGER NOT NULL,
+                scheduled_at INTEGER NOT NULL,
+                consumed_at INTEGER,
+                event_sequence INTEGER NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS continuation_triggers_by_project
+                ON continuation_triggers(project_id, scheduled_at);
+            CREATE INDEX IF NOT EXISTS continuation_triggers_by_task
+                ON continuation_triggers(project_id, task_id);
+            CREATE TABLE IF NOT EXISTS specialist_handoffs (
+                handoff_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                gate TEXT NOT NULL,
+                worker_role TEXT NOT NULL,
+                contract_id TEXT NOT NULL,
+                project_revision INTEGER NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS specialist_handoffs_by_contract
+                ON specialist_handoffs(project_id, contract_id, project_revision);
+            "#,
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?1)",
+            params![now_epoch() as i64],
+        )?;
         migration.commit()?;
         Ok(())
     }
