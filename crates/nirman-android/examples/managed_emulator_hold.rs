@@ -60,13 +60,17 @@ fn main() {
     println!("HOLD_SERIAL {serial}");
     println!("HOLD_READY stop={}", stop_file.display());
     let started = Instant::now();
+    let mut timed_out = false;
     while !stop_file.exists() {
         if started.elapsed() > Duration::from_secs(60 * 30) {
             eprintln!("HOLD_TIMEOUT the stop file never appeared");
+            timed_out = true;
             break;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+    // The emulator is released either way, but a hold that ended by timeout did
+    // not complete the requested observation and must never report success.
     match avd.release() {
         Ok(()) => println!("HOLD_RELEASED {serial}"),
         Err(error) => {
@@ -75,4 +79,7 @@ fn main() {
         }
     }
     let _ = std::fs::remove_file(&stop_file);
+    if timed_out {
+        std::process::exit(6);
+    }
 }

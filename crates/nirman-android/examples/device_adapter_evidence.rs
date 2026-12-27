@@ -7,14 +7,18 @@
 //! error code.
 //!
 //! Usage:
-//! `cargo run -p nirman-android --example device_adapter_evidence -- <apk> <workspace> <serial> <package> <activity> <tap-x> <tap-y>`
+//! `cargo run -p nirman-android --example device_adapter_evidence -- <apk> <workspace> <serial> <package> <activity> <tap-x> <tap-y> <environment-fingerprint> <toolchain-lock-id>`
+//!
+//! The environment fingerprint and toolchain lock id are supplied by the caller
+//! (`EnvironmentCapabilityRecord`) rather than invented here: a fabricated
+//! identity would misattribute the evidence it stamps.
 
 use std::path::PathBuf;
 
 use nirman_android::build::StdProcessRunner;
 use nirman_android::device::{
-    AbiFamily, AndroidDeviceAdapter, AndroidDeviceAdapterRecord, DeviceAdapterConfig,
-    DeviceDescriptor, DeviceKind, EmulatorDeviceAdapter, InteractionInput, SystemClock,
+    AndroidDeviceAdapter, AndroidDeviceAdapterRecord, DeviceAdapterConfig, DeviceDescriptor,
+    DeviceKind, EmulatorDeviceAdapter, InteractionInput, SystemClock,
 };
 
 fn print<T: serde::Serialize>(label: &str, value: &T) {
@@ -26,9 +30,9 @@ fn print<T: serde::Serialize>(label: &str, value: &T) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() < 7 {
+    if args.len() < 9 {
         eprintln!(
-            "usage: device_adapter_evidence <apk> <workspace> <serial> <package> <activity> <tap-x> <tap-y>"
+            "usage: device_adapter_evidence <apk> <workspace> <serial> <package> <activity> <tap-x> <tap-y> <environment-fingerprint> <toolchain-lock-id>"
         );
         std::process::exit(64);
     }
@@ -39,6 +43,12 @@ fn main() {
     let activity = args[4].clone();
     let tap_x: u32 = args[5].parse().expect("tap-x is a number");
     let tap_y: u32 = args[6].parse().expect("tap-y is a number");
+    let environment_fingerprint = args[7].clone();
+    let toolchain_lock_id = args[8].clone();
+    if environment_fingerprint.trim().is_empty() || toolchain_lock_id.trim().is_empty() {
+        eprintln!("environment fingerprint and toolchain lock id must not be empty");
+        std::process::exit(64);
+    }
 
     let sdk = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
         .join("Android")
@@ -51,8 +61,8 @@ fn main() {
         record,
         adb,
         &workspace,
-        "env-fingerprint-android-sdk-37-emulator-x86_64",
-        "toolchain-lock-local-sdk-37",
+        &environment_fingerprint,
+        &toolchain_lock_id,
         package.clone(),
     )
     .expect("adapter config");
@@ -107,5 +117,5 @@ fn main() {
     step!("capture_ui_hierarchy_after", adapter.capture_ui_hierarchy());
     step!("capture_screenshot_after", adapter.capture_screenshot());
     step!("release", adapter.release());
-    println!("DONE abi={:?}", AbiFamily::X86_64);
+    println!("DONE abi={:?}", acquired.abi_family);
 }
