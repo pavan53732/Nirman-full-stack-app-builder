@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod cache;
 pub mod capacity;
 pub mod change;
+pub mod change_projector;
 pub mod conversation;
 pub mod fidelity;
 pub mod item;
@@ -40,6 +41,11 @@ pub use change::{
     CHANGE_IMPACT_REPORT_FIELDS, CHANGE_REPORT_RECORD_FIELDS, ChangeCauseType, ChangeContextInputs,
     ChangeImpactReport, ChangeIntelligenceError, ChangeReportRecord, ChangeReportStatus,
     FieldProvenance, InMemoryChangeIntelligenceStore, ProjectionStatus, SourcePrecedence,
+};
+pub use change_projector::{
+    ChangeIntelligenceProjector, ChangeInvalidationProjection, ChangeProjectionInputs,
+    ProjectionEvidence, ProjectionFailure, ProjectionGap, ProjectionImpact, ProjectionOutcome,
+    ProjectionPreview, ProjectionRecovery, ProjectionTransaction, ProjectionValidation,
 };
 pub use conversation::{
     AttachmentDeletionStatus, ContinuationDecision, ContinuationOutcome, Conversation,

@@ -28,6 +28,7 @@ pub const CRATE: &str = "nirman-control-plane";
 
 pub mod approval_store;
 pub mod capacity;
+pub mod change_intelligence;
 pub mod checkpoint;
 pub mod continuity;
 pub mod conversation;
@@ -50,6 +51,12 @@ pub use approval_store::{
     choice_scope, choice_token, parse_choice,
 };
 pub use capacity::{LaunchReservation, LaunchReservationRequest, WorkerLaunchCapacity};
+pub use change_intelligence::{
+    CHANGE_REPORT_STATUS_COMPLETE, CHANGE_REPORT_STATUS_INCOMPLETE,
+    CHANGE_REPORT_STATUS_UNRESOLVED, ChangeIntelligenceRecoveryJob, ChangeIntelligenceStoreError,
+    ChangeRecoveryReason, ChangeReportRecordRow, CommittedChangeUnitRow, default_record_id,
+    ledger_timestamp, schedule_change_recovery,
+};
 pub use checkpoint::{CheckpointManager, FileCheckpoint, TaskCheckpoint};
 pub use continuity::{
     AggregateContinuityState, BackgroundContinuityRecord, ContinuityDimensions,

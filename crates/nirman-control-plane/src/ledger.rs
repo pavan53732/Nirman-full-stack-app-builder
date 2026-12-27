@@ -1501,6 +1501,44 @@ impl Ledger {
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
             params![now_epoch() as i64],
         )?;
+        // Schema version 14: durable ChangeReportRecord rows and the committed
+        // mutation-reporting units they are bound to (schema §1.74, BS §83, TA §87.5).
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS committed_change_units (
+                transaction_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                project_revision_before TEXT NOT NULL,
+                project_revision_after TEXT NOT NULL,
+                requirement_ids TEXT NOT NULL,
+                cause_type TEXT NOT NULL,
+                cause_id TEXT NOT NULL,
+                changed TEXT NOT NULL,
+                files TEXT NOT NULL,
+                committed_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS committed_change_units_by_revision
+                ON committed_change_units(project_id, project_revision_after, committed_at);
+            CREATE TABLE IF NOT EXISTS change_report_records (
+                record_id TEXT PRIMARY KEY,
+                transaction_id TEXT NOT NULL UNIQUE,
+                project_id TEXT NOT NULL,
+                project_revision_before TEXT NOT NULL,
+                project_revision_after TEXT NOT NULL,
+                status TEXT NOT NULL,
+                report TEXT,
+                failure_diagnostics TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS change_report_records_by_revision
+                ON change_report_records(project_id, project_revision_after, transaction_id);
+            "#,
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
+            params![now_epoch() as i64],
+        )?;
         migration.commit()?;
         Ok(())
     }
