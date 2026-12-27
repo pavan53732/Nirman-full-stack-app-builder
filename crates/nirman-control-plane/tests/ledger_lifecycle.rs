@@ -218,7 +218,9 @@ fn the_ledger_schema_is_versioned() {
     // terminal output; v12 adds durable revision-bound build_gate_records
     // (TA §84.2); v13 adds durable declared validation_plans (schema §2.49,
     // TA §58.9). Migrations are additive; no earlier version is rewritten.
-    assert_eq!(ledger.schema_version().expect("version"), 13);
+    // v14 (M110) adds durable continuation triggers (BS §27.11; TA §76.1) and
+    // specialist gate handoffs (TA §76.3).
+    assert_eq!(ledger.schema_version().expect("version"), 14);
 }
 /// A checkpoint record as the workspace writes it.
 fn checkpoint_body(id: &str, revision: &str, retention: &str) -> serde_json::Value {

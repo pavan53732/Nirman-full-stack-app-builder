@@ -17,6 +17,7 @@ pub mod progress;
 pub mod recovery;
 pub mod reducer;
 pub mod terminal;
+pub mod trace;
 pub mod worker_runtime;
 
 pub use cycle::{
@@ -45,6 +46,12 @@ pub use terminal::{
     InteractivePromptClass, InteractivePromptClassification, LongRunningProcessKind,
     ProcessActivityClass, ProcessObservation, PromptClassifier, PromptDecision, PromptObservation,
     PromptPolicyError, SafePromptDeclaration, TerminalPromptPolicy, classify_process_activity,
+};
+pub use trace::{
+    FailureContext, FailureContextInput, FailureContextPackage, MAX_CHANGED_FILES,
+    MAX_EVIDENCE_ENTRIES, MAX_EXCERPT_CHARS, MAX_EXCERPT_LINES, MAX_NEXT_ACTION_CONSTRAINTS,
+    MAX_PRIOR_STRATEGIES, MAX_VALIDATION_RESULTS, RuntimeTraceAnalyzer, TraceCapture,
+    TraceEvidence, TraceSource,
 };
 pub use worker_runtime::{
     BULK_HIGH_WATER_BYTES, BULK_LOW_WATER_BYTES, CONTROL_LANE_CAPACITY, FakeSpawn, FakeTransport,
