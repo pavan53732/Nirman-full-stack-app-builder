@@ -423,7 +423,7 @@ fn a_project_revision_change_invalidates_the_invocation_bound_to_the_old_revisio
 
 #[test]
 fn a_skill_version_change_invalidates_the_invocation_pinned_to_the_older_version() {
-    // R-08 (TEST-SKL-001, TA §19.1, ADR-154): a live invocation pinned to the
+    // R-09 (TEST-SKL-001, TA §19.1, ADR-154): a live invocation pinned to the
     // admitted version is invalidated when its skill resolves to another one.
     let registry = SkillsRegistry::discover(manifest_root()).expect("built-in tree indexes");
     let mut ledger = SkillLedger::new();

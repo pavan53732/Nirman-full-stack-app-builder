@@ -5609,7 +5609,7 @@ VALIDATING
     └── RECOVERING
 ```
 
-The diagram draws the nominal forward chain. A `REQUEST_AUTHORIZED` candidate is already bound to its declared emulator session, so device or emulator-session loss moves it to `RECOVERING` or `INVALIDATED` before the first observation instead of advancing; device loss invalidates the device-bound preview and its evidence and the preview waits for a valid new emulator session (build spec §69.8, §73.7 below). A build, install, launch, runtime, or visual failure moves the bound candidate to `FAILED_CANDIDATE` or `RECOVERING` over the same last-known-good record.
+The diagram draws the nominal forward chain. A `REQUEST_AUTHORIZED` candidate is already bound to its declared emulator session, so device or emulator-session loss moves it to `RECOVERING` or `INVALIDATED` before the first observation instead of advancing; device loss invalidates the device-bound preview and its evidence and the preview waits for a valid new emulator session (build spec §77.3, §77.4). A build, install, launch, runtime, or visual failure moves the bound candidate to `FAILED_CANDIDATE` or `RECOVERING` over the same last-known-good record (build spec §69.8; §73.7 below).
 
 `RUNNING_OBSERVED` requires a supervised process or device observation associated with the declared project revision. `PROMOTED_CURRENT` requires the canonical `PreviewPromotionGate` defined in §73.5.1 to pass. A model claim or a successful build alone cannot produce either state.
 

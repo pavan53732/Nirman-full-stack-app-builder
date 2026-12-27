@@ -202,9 +202,8 @@ impl PreviewStage {
     /// - `REQUEST_AUTHORIZED` → `RECOVERING`/`INVALIDATED` — once the preview
     ///   request is authorized the preview is bound to its emulator session, so
     ///   device or emulator-session loss invalidates the candidate before the
-    ///   first observation (AGENTS.md §7 device-loss rule; TA §73.4, §73.7;
-    ///   build spec §69.8) and the preview waits for a valid new emulator
-    ///   session.
+    ///   first observation (TA §73.4, §73.7; build spec §77.3, §77.4) and the
+    ///   preview waits for a valid new emulator session.
     /// - `BUILDING`/`BUILD_OBSERVED`/`INSTALLING`/`INSTALL_OBSERVED` →
     ///   `FAILED_CANDIDATE`/`RECOVERING` — a build, install, launch, or runtime
     ///   failure keeps the candidate failed or recovering while last-known-good
@@ -222,7 +221,8 @@ impl PreviewStage {
     /// - `STALE` → `RECOVERING` — a stale revision is recovered before it can be
     ///   observed again (TA §73.7).
     /// - `INVALIDATED` has no successor: it is terminal for its revision
-    ///   (build spec §69.8, `PreviewLabel::Invalidated`).
+    ///   (the TA §73.4 machine draws no edge from `INVALIDATED`;
+    ///   `PreviewLabel::Invalidated` is its truth label, TA §73.5).
     #[must_use]
     pub const fn legal_successors(self) -> &'static [Self] {
         match self {

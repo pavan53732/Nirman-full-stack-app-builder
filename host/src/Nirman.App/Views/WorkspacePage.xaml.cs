@@ -1948,7 +1948,7 @@ public sealed partial class WorkspacePage : Page
             .ToList();
         if (missing.Count > 0)
         {
-            _previewStartMissing = "the preview projection does not carry " + string.Join(", ", missing);
+            _previewStartMissing = "the preview.start request is missing " + string.Join(", ", missing);
             return;
         }
 
