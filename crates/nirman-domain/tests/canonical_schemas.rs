@@ -75,10 +75,21 @@ fn parse_document(text: &str) -> Vec<DocumentSchema> {
     schemas
 }
 
-fn document_schemas() -> Vec<DocumentSchema> {
+/// The canonical schema document with CRLF line endings normalized to `\n`.
+///
+/// A Windows checkout with `core.autocrlf=true` and no `.gitattributes` rule
+/// delivers CRLF bytes; every reader of the document goes through here so the
+/// normalization rule is stated once.
+fn schemas_document_text() -> String {
     let path = schemas_document_path();
     let text = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()));
+    text.replace("\r\n", "\n")
+}
+
+fn document_schemas() -> Vec<DocumentSchema> {
+    let path = schemas_document_path();
+    let text = schemas_document_text();
     let schemas = parse_document(&text);
     assert!(
         !schemas.is_empty(),
@@ -90,11 +101,7 @@ fn document_schemas() -> Vec<DocumentSchema> {
 
 /// The field names a schema block carries, in document order.
 fn block_fields(name: &str) -> Vec<String> {
-    let text = fs::read_to_string(schemas_document_path())
-        .unwrap_or_else(|error| panic!("nirman-schemas.md is readable: {error}"));
-    // A Windows checkout with `core.autocrlf=true` and no `.gitattributes`
-    // rule delivers CRLF bytes; the opening fence is always written `\n`.
-    let text = text.replace("\r\n", "\n");
+    let text = schemas_document_text();
     let opening = format!("```text\n{name}\n");
     let start = text
         .find(&opening)
