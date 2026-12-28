@@ -601,6 +601,10 @@ fn validation_plans_survive_a_restart_and_invalidate_by_revision() {
         resource_reservations: Vec::new(),
         stop_conditions: Vec::new(),
         evidence_requirements: vec!["build".to_owned()],
+        program: String::new(),
+        args: Vec::new(),
+        expected_outcome: String::new(),
+        owner: String::new(),
         check_bindings: Vec::new(),
         unresolved_mandatory_checks: Vec::new(),
     };

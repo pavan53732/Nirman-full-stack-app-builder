@@ -23,10 +23,7 @@
 //! pipe.
 
 use std::io;
-use std::io::Write as _;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -50,10 +47,6 @@ pub const DEFAULT_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// The worker heartbeats every ten seconds, so a short window keeps the
 /// synchronous caller responsive between messages without busy-waiting.
 pub const DEFAULT_RECEIVE_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// `CREATE_NO_WINDOW`: the worker is a console image, and it must not flash a
-/// console window when the supervisor runs without one.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The reply half of one host command.
 type Reply<T> = Sender<Result<T, String>>;
@@ -350,7 +343,7 @@ struct HostState {
     writer: Option<WriteHalf<NamedPipeServer>>,
     frames: Option<tokio::sync::mpsc::Receiver<Result<WorkerMessage, String>>>,
     reader: Option<tokio::task::JoinHandle<()>>,
-    child: Option<Child>,
+    child: Option<win32_pipe::WorkerChild>,
     /// The job every worker process and descendant runs inside (TA §57.11).
     /// Dropping it closes the last handle, and the job's kill-on-close limit
     /// terminates any remaining process of the attempt.
@@ -377,20 +370,9 @@ impl HostState {
             .map_err(|error| format!("cannot create {pipe_path}: {error}"))?;
         // The worker holds no provider credential or unrelated environment
         // (ADR-222): its environment is cleared to the three variables the
-        // Windows loader and temp directories require, never inherited.
-        let mut child = Command::new(executable)
-            .env_clear()
-            .env(
-                "SYSTEMROOT",
-                std::env::var_os("SYSTEMROOT").unwrap_or_default(),
-            )
-            .env("TEMP", std::env::var_os("TEMP").unwrap_or_default())
-            .env("TMP", std::env::var_os("TMP").unwrap_or_default())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | win32_pipe::CREATE_SUSPENDED)
-            .spawn()
+        // Windows loader and temp directories require, never inherited, and it
+        // runs under a restricted token (TA §57.11).
+        let child = win32_pipe::spawn_restricted_worker(executable, &[], container_sid)
             .map_err(|error| format!("cannot start {}: {error}", executable.display()))?;
         // The child starts suspended, is assigned to its own SandboxJob, and
         // only then resumed: it cannot run an instruction outside the job.
@@ -399,38 +381,27 @@ impl HostState {
         ) {
             Ok(job) => job,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.kill_and_wait();
                 return Err(format!("cannot create the worker sandbox job: {error}"));
             }
         };
         if let Err(error) = job
-            .assign_pid(child.id())
-            .and_then(|()| win32_pipe::resume_suspended_process(child.id()))
+            .assign_pid(child.process_id())
+            .and_then(|()| child.resume())
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill_and_wait();
             return Err(format!("cannot contain the worker process: {error}"));
         }
         self.job = Some(job);
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            self.job = None;
-            return Err("the worker process has no standard input".to_owned());
-        };
-        let delivered = stdin
-            .write_all(token_line.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush());
-        drop(stdin);
+        let delivered = child
+            .write_stdin(token_line.as_bytes())
+            .and_then(|()| child.write_stdin(b"\n"));
         if let Err(error) = delivered {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill_and_wait();
             self.job = None;
             return Err(format!("cannot deliver the launch token: {error}"));
         }
-        let process_id = child.id();
+        let process_id = child.process_id();
         self.server = Some(server);
         self.child = Some(child);
         Ok(process_id)
@@ -513,9 +484,8 @@ impl HostState {
         }
         self.frames = None;
         self.server = None;
-        let mut child = self.child.take()?;
-        let _ = child.kill();
-        let code = child.wait().ok().and_then(|status| status.code());
+        let child = self.child.take()?;
+        let code = child.kill_and_wait();
         self.job = None;
         code
     }

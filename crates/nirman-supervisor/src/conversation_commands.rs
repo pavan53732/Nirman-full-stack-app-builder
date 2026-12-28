@@ -389,7 +389,9 @@ fn check_base(payload: &Value, record: &ConversationRecord) -> Result<(), Coordi
 /// The intervening-change set the Continue state machine inspects (BS §82.1).
 ///
 /// The transaction identities are the durable construction mutations the
-/// project recorded since the conversation's last commit; the conflict flags
+/// project recorded since the conversation's last commit; `changeReportIds`
+/// are the durable `ChangeReportRecord` obligations committed with those
+/// mutations (`ConstructionTransactionManager::commit`); the conflict flags
 /// come from the conflicting requirement and locked-decision identities the
 /// caller declares, since the `ChangeImpactReport` projection that owns them is
 /// not committed in this build.
@@ -405,15 +407,30 @@ fn intervening_changes(
         .map(|commit| commit.recorded_at)
         .unwrap_or_default();
     let mut construction_transaction_ids = Vec::new();
+    let mut change_report_ids = Vec::new();
     for event in ledger.events_after(project_id, 0)? {
         if event.recorded_at < since || !MUTATION_EVENTS.contains(&event.event_type.as_str()) {
             continue;
         }
         construction_transaction_ids.push(format!("{project_id}:{}", event.sequence));
+        let Some(checkpoint) = event.payload.get("checkpointId").and_then(Value::as_str) else {
+            continue;
+        };
+        let record = ledger
+            .change_report_record(&format!("txn-{checkpoint}"))
+            .map_err(|error| CoordinationError::Invalid {
+                code: "CHANGE_REPORT_LOOKUP_FAILED",
+                message: error.to_string(),
+            })?;
+        if let Some(record) = record
+            && !change_report_ids.contains(&record.record_id)
+        {
+            change_report_ids.push(record.record_id);
+        }
     }
     Ok(InterveningChanges {
         construction_transaction_ids,
-        change_report_ids: Vec::new(),
+        change_report_ids,
         conflicts_with_settled_requirements: !text_list(payload, "conflictingRequirementIds")
             .is_empty(),
         modifies_locked_decisions: !text_list(payload, "modifyingDecisionIds").is_empty(),

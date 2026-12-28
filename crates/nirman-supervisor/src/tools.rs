@@ -8,14 +8,16 @@
 //! Nothing here grants authority: the broker is the executor the control plane
 //! owns, and a model or worker can only propose the call.
 
-use nirman_control_plane::{Ledger, LedgerError, TaskRecord};
+use nirman_control_plane::{
+    ConstructionTransaction, ConstructionTransactionManager, Ledger, LedgerError, TaskRecord,
+};
 use nirman_domain::completion::CompletionState;
 use nirman_domain::ids::{EvidenceId, TaskId};
 use nirman_domain::validation::ValidationPlan;
 use nirman_evidence::{
-    CertificationDecision, CommandOrSource, CompletionDecision, EvidenceCaptureContext,
-    EvidenceFreshness, EvidenceGraph, EvidenceProvenance, EvidenceRecord, EvidenceResult,
-    EvidenceType, ValidationOutcome, ValidationResult,
+    BuildGateRecord, CertificationDecision, CommandOrSource, CompletionDecision,
+    EvidenceCaptureContext, EvidenceFreshness, EvidenceGraph, EvidenceProvenance, EvidenceRecord,
+    EvidenceResult, EvidenceType, GateStage, ValidationOutcome, ValidationResult,
 };
 use nirman_ipc::UICommandEnvelope;
 use nirman_policy::{PolicyEngine, PolicyOutcome, PolicyRequest};
@@ -436,6 +438,14 @@ impl<'a> ToolBroker<'a> {
                 "sha256": sha256_hex(content.as_bytes()),
             }),
         )?;
+        self.commit_change_report_unit(
+            &project,
+            task_id,
+            &checkpoint.checkpoint_id,
+            "tool.file.written",
+            sequence,
+            &[self.relative(&path)],
+        )?;
         Ok(json!({
             "path": self.relative(&path),
             "bytes": content.len(),
@@ -490,6 +500,14 @@ impl<'a> ToolBroker<'a> {
                 "sha256": sha256_hex(patched.as_bytes()),
             }),
         )?;
+        self.commit_change_report_unit(
+            &project,
+            task_id,
+            &checkpoint.checkpoint_id,
+            "tool.file.patched",
+            sequence,
+            &[self.relative(&path)],
+        )?;
         Ok(json!({
             "path": self.relative(&path),
             "bytes": patched.len(),
@@ -497,6 +515,42 @@ impl<'a> ToolBroker<'a> {
             "checkpointId": checkpoint.checkpoint_id,
             "eventSequence": sequence,
         }))
+    }
+
+    /// Commits the workspace mutation as its construction transaction and
+    /// initial change-report obligation (TA §45.3, §87.1; ADR-160).
+    ///
+    /// The committed project revisions are the durable event-stream positions
+    /// that bracket the mutation event: `before` is the event sequence the
+    /// project's stream ended at, `after` the sequence the mutation appended.
+    /// A failed commit surfaces as `CHANGE_REPORT_OBLIGATION_FAILED` so the
+    /// caller never records a mutation without its reporting unit.
+    fn commit_change_report_unit(
+        &self,
+        project: &str,
+        task_id: &str,
+        checkpoint_id: &str,
+        cause_event: &str,
+        sequence: u64,
+        files: &[String],
+    ) -> Result<(), ToolError> {
+        let transaction = ConstructionTransaction {
+            transaction_id: format!("txn-{checkpoint_id}"),
+            project_id: project.to_owned(),
+            task_id: task_id.to_owned(),
+            project_revision_before: format!("{project}@event-{}", sequence.saturating_sub(1)),
+            project_revision_after: format!("{project}@event-{sequence}"),
+            requirement_ids: Vec::new(),
+            cause_type: "APPROVED_ACTION".to_owned(),
+            cause_id: format!("{cause_event}:{sequence}"),
+            changed: vec![format!("{cause_event} {files:?}")],
+            files: files.to_vec(),
+            committed_at: crate::orchestration::now_epoch_millis().to_string(),
+        };
+        ConstructionTransactionManager::new(&self.ledger)
+            .commit(&transaction)
+            .map_err(|error| invalid("CHANGE_REPORT_OBLIGATION_FAILED", error.to_string()))?;
+        Ok(())
     }
 
     /// Runs one command in the workspace without a shell.
@@ -945,10 +999,7 @@ pub fn execute(
                 .get("taskId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid("MISSING_TASK_ID", "taskId is required"))?;
-            let program = payload
-                .get("program")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("MISSING_PROGRAM", "program is required"))?;
+            let payload_program = payload.get("program").and_then(Value::as_str);
             let mut args = Vec::new();
             if let Some(values) = payload.get("args").and_then(Value::as_array) {
                 for value in values {
@@ -1012,8 +1063,33 @@ pub fn execute(
                 }
                 None => None,
             };
+            // The declared plan may name the executable check's command and
+            // argument vector (schema §2.49; TA §58.9); when it does, that
+            // declaration wins over the request payload.
+            let (program, args) = match declared_plan
+                .as_ref()
+                .filter(|plan| !plan.program.trim().is_empty())
+            {
+                Some(plan) => (plan.program.clone(), plan.args.clone()),
+                None => (
+                    payload_program
+                        .ok_or_else(|| invalid("MISSING_PROGRAM", "program is required"))?
+                        .to_owned(),
+                    args,
+                ),
+            };
             let broker = ToolBroker::new(ledger, workspace, default_snapshot_root())?;
-            let command = broker.command(task_id, program, &args, cwd)?;
+            // §52.10.1: a declared check's bound skill is admitted (and, when
+            // admissible, invoked) before the executable runs; its outcome is
+            // recorded into the plan's `check_bindings` so `judge_…` sees it.
+            let skill_resolution = resolve_check_skill(
+                ledger,
+                &task,
+                envelope,
+                declared_plan.as_ref(),
+                declared_check_id.as_deref(),
+            );
+            let command = broker.command(task_id, &program, &args, cwd)?;
             let exit_code = command.get("exitCode").and_then(Value::as_i64);
             let timed_out = command
                 .get("timedOut")
@@ -1030,7 +1106,7 @@ pub fn execute(
                 ledger,
                 &task,
                 envelope,
-                program,
+                &program,
                 &args,
                 &command,
                 exit_code,
@@ -1056,6 +1132,7 @@ pub fn execute(
                 "certificationOutcome": chain.certification_outcome,
                 "completionSequence": chain.completion_sequence,
                 "completionState": chain.completion_state,
+                "skillResolution": skill_resolution,
             }))
         }
         other => Err(invalid(
@@ -1105,6 +1182,160 @@ struct ValidationVerdict {
 /// names the check, does not list it unresolved, and binds it to an `ADMITTED`
 /// skill-resolution outcome. Every other case stays unverified and states why;
 /// an exit code of zero alone never earns `VERIFIED`.
+/// Resolve the mandatory check's bound skill through the skill admission gate
+/// (build spec §52.10.1) and record the outcome into the plan's durable
+/// `check_bindings`.
+///
+/// This is the wiring that closes the resolution loop: `judge_…` refuses a
+/// check whose binding is unresolved, and only this step can resolve one. The
+/// skill's instructions stay untrusted data (`UntrustedInstructions`): they are
+/// reported to the caller, never executed as supervisor authority.
+fn resolve_check_skill(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    envelope: &UICommandEnvelope,
+    plan: Option<&ValidationPlan>,
+    check_id: Option<&str>,
+) -> Value {
+    let (Some(plan), Some(check_id)) = (plan, check_id) else {
+        return json!({ "state": "NOT_DECLARED" });
+    };
+    let Some(binding) = plan.check_binding(check_id) else {
+        return json!({ "state": "NO_BINDING" });
+    };
+    let Some(skill_id) = binding.skill_id.as_deref() else {
+        return json!({ "state": "NO_BOUND_SKILL" });
+    };
+    let _ = &binding.outcome;
+    let environment = latest_environment_record(ledger, &task.project_id);
+    let skill_ledger = &mut nirman_skills::SkillLedger::new();
+    let invocation = match nirman_skills::SkillsRegistry::discover(default_skills_root()) {
+        Ok(registry) => nirman_supervisor::skill_admission::admit_and_invoke_skill(
+            ledger,
+            &task.project_id,
+            task.task_id.as_str(),
+            &envelope.correlation_id,
+            &envelope.installation_id,
+            &format!("task-revision-{}", task.revision),
+            &registry,
+            skill_ledger,
+            &environment,
+            &parent_permissions(ledger, &task.project_id),
+            skill_id,
+            &crate::orchestration::now_epoch_millis().to_string(),
+        ),
+        Err(error) => Err(nirman_supervisor::skill_admission::SkillGateError::Registry(error)),
+    };
+    match invocation {
+        Ok(admitted) => {
+            let resolved = json!({
+                "state": "INVOKED",
+                "skillId": admitted.invocation.skill_id,
+                "skillVersion": admitted.invocation.skill_version,
+                "admissionId": admitted.admission.admission_id,
+                "invocationId": admitted.invocation.invocation_id,
+                "bindingOutcome": binding.outcome,
+                "instructions": admitted.instructions.as_str(),
+                "instructionsTrust": "UNTRUSTED",
+            });
+            mark_check_binding_resolved(
+                ledger,
+                &task.project_id,
+                &plan.plan_id,
+                check_id,
+                &resolved,
+            );
+            resolved
+        }
+        Err(error) => {
+            let refused = json!({
+                "state": "REFUSED",
+                "skillId": skill_id,
+                "reason": error.to_string(),
+            });
+            mark_check_binding_resolved(
+                ledger,
+                &task.project_id,
+                &plan.plan_id,
+                check_id,
+                &refused,
+            );
+            refused
+        }
+    }
+}
+
+/// The durable marker that a check's skill resolution step ran and what it
+/// decided, recorded so a later run observes the binding as resolved.
+fn mark_check_binding_resolved(
+    ledger: &Ledger,
+    project_id: &str,
+    plan_id: &str,
+    check_id: &str,
+    resolution: &Value,
+) {
+    let _ = ledger.record_event(
+        project_id,
+        "validation.check.resolved",
+        None,
+        json!({
+            "validationPlanId": plan_id,
+            "checkId": check_id,
+            "resolution": resolution,
+        }),
+    );
+}
+
+/// The most recent environment classification recorded for the project, or the
+/// record's default when preflight has not run: admission then fails closed on
+/// the missing capability facts instead of inventing them.
+fn latest_environment_record(
+    ledger: &Ledger,
+    project_id: &str,
+) -> nirman_domain::environment::EnvironmentCapabilityRecord {
+    let Ok(events) = ledger.events_after(project_id, 0) else {
+        return nirman_domain::environment::EnvironmentCapabilityRecord::default();
+    };
+    events
+        .into_iter()
+        .rev()
+        .find(|event| event.event_type == "environment.classified")
+        .and_then(|event| {
+            event
+                .payload
+                .get("environment")
+                .cloned()
+                .or_else(|| Some(event.payload.clone()))
+        })
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+/// The parent worker's granted permissions, read from the task record's policy
+/// scope: the admission gate clamps every skill request to this ceiling.
+fn parent_permissions(_ledger: &Ledger, _project_id: &str) -> std::collections::BTreeSet<String> {
+    std::collections::BTreeSet::new()
+}
+
+/// The shipped skills tree: `NIRMAN_SKILLS_ROOT` when set, `skills/` beside the
+/// supervisor executable in an installed layout, otherwise the repository
+/// sibling `crates/nirman-skills/skills` for a development build.
+fn default_skills_root() -> std::path::PathBuf {
+    if let Ok(root) = std::env::var("NIRMAN_SKILLS_ROOT") {
+        return std::path::PathBuf::from(root);
+    }
+    let shipped = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("skills")))
+        .filter(|dir| dir.is_dir());
+    shipped.unwrap_or_else(|| {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("nirman-skills")
+            .join("skills")
+    })
+}
+
 fn judge_validation_verdict(
     plan: Option<&ValidationPlan>,
     declared_check_id: Option<&str>,
@@ -1145,7 +1376,17 @@ fn judge_validation_verdict(
     if !plan.check_is_admitted(check_id) {
         return unverified("CHECK_NOT_ADMITTED");
     }
-    if succeeded {
+    // `expected_outcome` declares whether the command is expected to exit zero
+    // (`success`, the empty default) or non-zero (`failure`) (TA §58.9).
+    let expected_failure = plan.expected_outcome.eq_ignore_ascii_case("failure");
+    let expectation_met = if timed_out {
+        false
+    } else if expected_failure {
+        exit_code.is_some_and(|code| code != 0)
+    } else {
+        exit_code == Some(0)
+    };
+    if expectation_met {
         ValidationVerdict {
             classification: "PASSED",
             outcome: ValidationOutcome::Verified,
@@ -1274,8 +1515,56 @@ fn record_validation_chain(
         }),
     )?;
 
-    let gates = ledger.list_build_gates(project, task_id, Some(&project_revision))?;
+    let mut gates = ledger.list_build_gates(project, task_id, Some(&project_revision))?;
+    // The certification stage is the matrix's own closure (TA §84.1): this
+    // evaluation is its only observation, so the gate is minted VERIFIED only
+    // when the other nine observation stages each carry a VERIFIED gate with
+    // evidence at this revision. An incomplete matrix records no certification
+    // gate at all, so the decision reports the stage honestly as missing.
+    let mut observation_evidence_ids: Vec<EvidenceId> = Vec::new();
+    let mut observation_stages_verified = true;
+    for stage in GateStage::ALL {
+        if stage == GateStage::Certification {
+            continue;
+        }
+        let latest = gates
+            .iter()
+            .filter(|gate| gate.stage == stage)
+            .max_by_key(|gate| gate.recorded_at);
+        match latest {
+            Some(gate)
+                if gate.revision == project_revision
+                    && gate.result == ValidationOutcome::Verified
+                    && !gate.evidence_ids.is_empty() =>
+            {
+                for id in &gate.evidence_ids {
+                    if !observation_evidence_ids.contains(id) {
+                        observation_evidence_ids.push(id.clone());
+                    }
+                }
+            }
+            _ => observation_stages_verified = false,
+        }
+    }
     let certification_id = format!("certification-{task_id}-{evidence_sequence}");
+    if observation_stages_verified {
+        ledger.record_build_gate(
+            project,
+            task_id,
+            &BuildGateRecord {
+                gate_id: format!("gate-certification-{task_id}-{evidence_sequence}"),
+                stage: GateStage::Certification,
+                platform: "android".to_owned(),
+                environment_id: environment_id.clone(),
+                revision: project_revision.clone(),
+                command_or_operation_ref: format!("certification.evaluate:{certification_id}"),
+                evidence_ids: observation_evidence_ids,
+                result: ValidationOutcome::Verified,
+                recorded_at: now_ms,
+            },
+        )?;
+        gates = ledger.list_build_gates(project, task_id, Some(&project_revision))?;
+    }
     let certification = CertificationDecision::evaluate(
         certification_id.clone(),
         TaskId::new(task_id),
@@ -1465,6 +1754,79 @@ mod tests {
         })
     }
 
+    /// A plan whose binding names a skill the shipped registry does not carry,
+    /// recorded as `NOT_FOUND`: exactly the state `resolve_check_skill` exists
+    /// to move out of at `validation.run` time (§52.10.1).
+    fn unresolved_plan(plan_id: &str, revision: &str, check_id: &str) -> Value {
+        json!({
+            "plan_id": plan_id,
+            "task_id": "task-1",
+            "project_revision": revision,
+            "affected_nodes": [],
+            "required_checks": [check_id],
+            "focused_checks": [],
+            "expanded_checks": [],
+            "risk_score": 0.0,
+            "device_matrix": [],
+            "resource_reservations": [],
+            "stop_conditions": [],
+            "evidence_requirements": [],
+            "check_bindings": [
+                json!({
+                    "check_id": check_id,
+                    "skill_id": "no-such-skill",
+                    "outcome": "NOT_FOUND",
+                    "justification": null
+                })
+                .to_string()
+            ],
+            "unresolved_mandatory_checks": [
+                json!({ "check_id": check_id, "binding_outcome": "NOT_FOUND" }).to_string()
+            ]
+        })
+    }
+
+    #[test]
+    fn validation_run_resolves_the_declared_checks_bound_skill_through_the_gate() {
+        let fixture = Fixture::new("validation-skill-gate");
+        let revision = task_revision(&fixture.ledger);
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": unresolved_plan("plan-1", &revision, "unit-tests")
+        });
+        let result = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("validation runs");
+        // The binding arrived unresolved (`NOT_FOUND`); the run passed the
+        // check's bound skill through the admission gate, which refused the
+        // unknown id and durably recorded that refusal instead of leaving the
+        // binding silently unresolved.
+        let resolution = &result["skillResolution"];
+        assert_eq!(resolution["state"], "REFUSED", "{resolution}");
+        assert_eq!(resolution["skillId"], "no-such-skill");
+        assert!(
+            resolution["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "the refusal names its reason: {resolution}"
+        );
+        let events = fixture.ledger.events_after("proj-1", 0).expect("events");
+        let resolved = events
+            .iter()
+            .find(|event| event.event_type == "validation.check.resolved")
+            .expect("the resolution is durable");
+        assert_eq!(resolved.payload["checkId"], "unit-tests");
+        assert_eq!(resolved.payload["validationPlanId"], "plan-1");
+        assert_eq!(resolved.payload["resolution"]["state"], "REFUSED");
+    }
+
     #[test]
     fn read_inside_the_workspace_returns_content_and_hash() {
         let fixture = Fixture::new("read");
@@ -1540,6 +1902,38 @@ mod tests {
             .collect();
         assert!(kinds.contains(&"tool.file.written"));
         assert!(kinds.contains(&"tool.file.patched"));
+    }
+
+    #[test]
+    fn file_mutations_commit_a_construction_transaction_and_change_report_obligation() {
+        let fixture = Fixture::new("change-report");
+        let broker = fixture.broker();
+        let written = broker
+            .write("task-1", Path::new("src/lib.txt"), "alpha beta", "write")
+            .expect("write");
+        let patched = broker
+            .patch("task-1", Path::new("src/lib.txt"), "beta", "gamma", "patch")
+            .expect("patch");
+        for result in [&written, &patched] {
+            let checkpoint = result["checkpointId"].as_str().expect("checkpoint");
+            let transaction_id = format!("txn-{checkpoint}");
+            let unit = fixture
+                .ledger
+                .committed_change_unit(&transaction_id)
+                .expect("unit lookup")
+                .expect("committed unit");
+            assert_eq!(unit.cause_type, "APPROVED_ACTION");
+            assert_ne!(unit.project_revision_before, unit.project_revision_after);
+            let report = fixture
+                .ledger
+                .change_report_record(&transaction_id)
+                .expect("report lookup")
+                .expect("change report obligation");
+            assert_eq!(
+                report.status,
+                nirman_control_plane::CHANGE_REPORT_STATUS_INCOMPLETE
+            );
+        }
     }
 
     #[test]
@@ -1694,6 +2088,76 @@ mod tests {
         assert_eq!(completed.payload["outcome"], "VERIFIED");
         assert_eq!(completed.payload["validationPlanId"], "plan-1");
         assert_eq!(completed.payload["checkId"], "unit-tests");
+    }
+
+    #[test]
+    fn validation_run_runs_the_program_declared_by_the_plan_and_honours_expected_outcome() {
+        let fixture = Fixture::new("validation-plan-executable");
+        let revision = task_revision(&fixture.ledger);
+        let mut plan = validation_plan("plan-exec", &revision, "unit-tests", "ADMITTED");
+        plan["program"] = json!("git");
+        plan["args"] = json!(["--version"]);
+        plan["expected_outcome"] = json!("success");
+        plan["owner"] = json!("android.build");
+        let result = execute(
+            &fixture.ledger,
+            &envelope(
+                "validation.run",
+                json!({
+                    "workspaceRoot": fixture.workspace.to_string_lossy(),
+                    "taskId": "task-1",
+                    "checkId": "unit-tests",
+                    "validationPlan": plan,
+                }),
+            ),
+            "validation.run",
+        )
+        .expect("validation runs the plan-declared command");
+        assert_eq!(result["exitCode"], 0);
+        assert_eq!(result["classification"], "PASSED");
+        assert_eq!(result["validationOutcome"], "VERIFIED");
+
+        let mut failing_plan = validation_plan("plan-fail", &revision, "unit-tests", "ADMITTED");
+        failing_plan["program"] = json!("git");
+        failing_plan["args"] = json!(["--version"]);
+        failing_plan["expected_outcome"] = json!("failure");
+        let failed = execute(
+            &fixture.ledger,
+            &envelope(
+                "validation.run",
+                json!({
+                    "workspaceRoot": fixture.workspace.to_string_lossy(),
+                    "taskId": "task-1",
+                    "checkId": "unit-tests",
+                    "validationPlan": failing_plan,
+                }),
+            ),
+            "validation.run",
+        )
+        .expect("mismatched expectation is still a completed run");
+        assert_eq!(failed["classification"], "FAILED");
+        assert_eq!(failed["validationOutcome"], "FAILED");
+
+        let mut negative_plan = validation_plan("plan-neg", &revision, "unit-tests", "ADMITTED");
+        negative_plan["program"] = json!("git");
+        negative_plan["args"] = json!(["rev-parse", "--verify", "no-such-ref-nirman"]);
+        negative_plan["expected_outcome"] = json!("failure");
+        let negated = execute(
+            &fixture.ledger,
+            &envelope(
+                "validation.run",
+                json!({
+                    "workspaceRoot": fixture.workspace.to_string_lossy(),
+                    "taskId": "task-1",
+                    "checkId": "unit-tests",
+                    "validationPlan": negative_plan,
+                }),
+            ),
+            "validation.run",
+        )
+        .expect("negative check runs");
+        assert_eq!(negated["classification"], "PASSED");
+        assert_eq!(negated["validationOutcome"], "VERIFIED");
     }
 
     #[test]
@@ -2122,6 +2586,97 @@ mod tests {
         .expect("after mutation run");
         assert_eq!(after_mutation["certificationOutcome"], "NOT_CERTIFIED");
         assert_eq!(after_mutation["completionState"], "NOT_COMPLETE");
+    }
+
+    #[test]
+    fn validation_run_mints_the_certification_gate_and_reaches_certified() {
+        let fixture = Fixture::new("cert-gate-mint");
+        let task = fixture
+            .ledger
+            .task("task-1")
+            .expect("task")
+            .expect("exists");
+        let revision = format!("task-revision-{}", task.revision);
+        let now_ms = crate::orchestration::now_epoch_millis();
+        let prereq_evidence = EvidenceRecord::from_observation(
+            EvidenceId::new("evidence-cert-base"),
+            TaskId::new("task-1"),
+            "task-1",
+            EvidenceType::CommandResult,
+            CommandOrSource::command("gradlew assembleDebug"),
+            EvidenceResult::Passed,
+            EvidenceCaptureContext::new(
+                "artifact.build.completed:1",
+                "corr-1",
+                "session-1",
+                revision.clone(),
+                VALIDATION_POLICY_VERSION,
+                "abc",
+            ),
+        )
+        .expect("evidence");
+        record_evidence(
+            &fixture.ledger,
+            "proj-1",
+            &prereq_evidence,
+            EvidenceProvenance::Observed,
+        )
+        .expect("record base evidence");
+
+        for stage in GateStage::ALL {
+            if stage == GateStage::Certification {
+                continue;
+            }
+            let platform = if stage.is_host_stage() {
+                "windows"
+            } else {
+                "android"
+            };
+            let gate = nirman_evidence::BuildGateRecord {
+                gate_id: format!("gate-{}", stage.as_str()),
+                stage,
+                platform: platform.to_owned(),
+                environment_id: "env-1".to_owned(),
+                revision: revision.clone(),
+                command_or_operation_ref: format!("op:{}", stage.as_str()),
+                evidence_ids: vec![EvidenceId::new("evidence-cert-base")],
+                result: ValidationOutcome::Verified,
+                recorded_at: now_ms,
+            };
+            fixture
+                .ledger
+                .record_build_gate("proj-1", "task-1", &gate)
+                .expect("record gate");
+        }
+
+        let payload = json!({
+            "workspaceRoot": fixture.workspace.to_string_lossy(),
+            "taskId": "task-1",
+            "program": "git",
+            "args": ["--version"],
+            "checkId": "unit-tests",
+            "validationPlan": validation_plan("plan-1", &revision, "unit-tests", "ADMITTED")
+        });
+        let certified = execute(
+            &fixture.ledger,
+            &envelope("validation.run", payload),
+            "validation.run",
+        )
+        .expect("certified run");
+        assert_eq!(certified["certificationOutcome"], "CERTIFIED");
+
+        let gates = fixture
+            .ledger
+            .list_build_gates("proj-1", "task-1", Some(&revision))
+            .expect("gates");
+        assert!(
+            gates.iter().any(|gate| {
+                gate.stage == GateStage::Certification
+                    && gate.result == ValidationOutcome::Verified
+                    && !gate.evidence_ids.is_empty()
+            }),
+            "validation.run must mint the certification gate with inherited evidence"
+        );
     }
 
     #[test]

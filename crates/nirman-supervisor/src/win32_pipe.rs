@@ -116,6 +116,31 @@ struct ThreadEntry32 {
 /// `CREATE_SUSPENDED`: start the child with its initial thread suspended so it
 /// can be assigned to its [`SandboxJob`] before it executes.
 pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// `CREATE_NO_WINDOW`: a console child must not flash a console window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// `STARTF_USESTDHANDLES`: the standard handles in `STARTUPINFO` are real.
+const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+/// `TOKEN_ASSIGN_PRIMARY`: the token may be given to a new process.
+const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+/// `TOKEN_DUPLICATE`: the token may be duplicated or restricted.
+const TOKEN_DUPLICATE: u32 = 0x0002;
+/// `TOKEN_ADJUST_GROUPS`: the token's groups may be changed.
+const TOKEN_ADJUST_GROUPS: u32 = 0x0040;
+/// `TOKEN_ADJUST_DEFAULT`: the token's default DACL may be changed.
+const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+/// `DISABLE_MAX_PRIVILEGE`: drop every privilege from the restricted token.
+const DISABLE_MAX_PRIVILEGE: u32 = 0x0000_0001;
+/// `BUILTIN\Users`: the group whose read/execute grants let system images and
+/// libraries load under the restricted token's second access check.
+const BUILTIN_USERS_SID: &str = "S-1-5-32-545";
+/// `NT AUTHORITY\RESTRICTED`: the SID the desktop and window station DACLs
+/// grant to restricted-token processes; without it the child dies at startup
+/// with `STATUS_ACCESS_DENIED`.
+const RESTRICTED_CODE_SID: &str = "S-1-5-12";
+/// `CREATE_UNICODE_ENVIRONMENT`: the supplied environment block is UTF-16.
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+/// `INFINITE` for `WaitForSingleObject`.
+const WAIT_INFINITE: u32 = u32::MAX;
 
 /// `TH32CS_SNAPTHREAD`: snapshot every thread of the system.
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
@@ -204,6 +229,8 @@ unsafe extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
     fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
     fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
+    fn TerminateProcess(process: Handle, exit_code: u32) -> Bool;
+    fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> Bool;
 }
 
 /// Resume the initial thread of a process started with [`CREATE_SUSPENDED`].
@@ -334,6 +361,31 @@ unsafe extern "system" {
         sacl: *mut *mut c_void,
         descriptor: *mut *mut c_void,
     ) -> u32;
+    fn ConvertStringSidToSidW(string: *const u16, sid: *mut Psid) -> Bool;
+    fn CreateRestrictedToken(
+        base_token: Handle,
+        flags: u32,
+        disable_count: u32,
+        disable_sids: *mut SidAndAttributes,
+        delete_count: u32,
+        delete_sids: *mut SidAndAttributes,
+        restrict_count: u32,
+        restrict_sids: *mut SidAndAttributes,
+        new_token: *mut Handle,
+    ) -> Bool;
+    fn CreateProcessAsUserW(
+        token: Handle,
+        application_name: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut SecurityAttributes,
+        thread_attributes: *mut SecurityAttributes,
+        inherit_handles: Bool,
+        creation_flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup_info: *const StartupInfoW,
+        process_information: *mut ProcessInformation,
+    ) -> Bool;
 }
 
 // --- Observed peer identity ------------------------------------------------
@@ -1112,6 +1164,40 @@ mod tests {
             "the derived SID is admitted as the second ACE of the worker DACL"
         );
     }
+
+    #[test]
+    fn a_restricted_worker_token_is_created_for_a_lease_container_sid() {
+        let container_sid = derive_worker_container_sid("lease-restricted-token");
+        let token = create_restricted_worker_token(Some(&container_sid))
+            .expect("a restricted token can be derived from the supervisor token");
+        assert!(!token.raw().is_null());
+    }
+
+    #[test]
+    fn a_restricted_worker_token_is_refused_for_a_malformed_container_sid() {
+        assert!(create_restricted_worker_token(Some("S-1-5-21-1-2-3-1001")).is_err());
+    }
+
+    #[test]
+    fn a_process_spawned_suspended_under_the_restricted_token_runs_and_exits() {
+        let container_sid = derive_worker_container_sid("lease-restricted-spawn");
+        let child = spawn_restricted_worker(
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            &["/c", "exit 7"],
+            Some(&container_sid),
+        )
+        .expect("the restricted token can start a system process");
+        let job = SandboxJob::create(SandboxProfile::RestrictedProcess)
+            .expect("the sandbox job is created");
+        job.assign_pid(child.process_id())
+            .and_then(|()| child.resume())
+            .expect("the suspended child is assigned to the job and resumed");
+        assert_eq!(
+            child.wait(),
+            Some(7),
+            "the child runs under the restricted token and reports its exit code"
+        );
+    }
 }
 
 // --- Windows Job Object & ConPTY (TA §57.7, BS §26.5) ---------------------
@@ -1666,6 +1752,330 @@ impl Drop for ConPtySession {
             }
         }
     }
+}
+
+// --- Restricted worker token & suspended spawn (TA §3.5, §57.11, ADR-267) --
+
+/// A restricted primary token derived from the supervisor's own token.
+///
+/// Every privilege is dropped (`DISABLE_MAX_PRIVILEGE`), and the second access
+/// check is limited to the user's own SID, `BUILTIN\Users`, and
+/// `NT AUTHORITY\RESTRICTED`: the worker can still load its image, system
+/// libraries, use the desktop, and open its pipe through the user ACE of the
+/// worker DACL, but nothing granted only via broad groups (Authenticated
+/// Users, Everyone, Administrators) is reachable.
+///
+/// The per-lease container SID cannot enter the restricting list: the system
+/// refuses AppContainer SIDs (`S-1-15-2-…`) there with `ERROR_INVALID_PARAMETER`,
+/// so the container ACE of the two-ACE pipe DACL stays a defense-in-depth
+/// grant for a future AppContainer launch and the user ACE carries the worker.
+pub struct RestrictedWorkerToken {
+    handle: Handle,
+}
+
+impl RestrictedWorkerToken {
+    fn raw(&self) -> Handle {
+        self.handle
+    }
+}
+
+impl Drop for RestrictedWorkerToken {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn convert_string_sid(text: &str) -> io::Result<Psid> {
+    let wide = to_wide(text);
+    let mut sid: Psid = std::ptr::null_mut();
+    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+    if ok == 0 || sid.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot convert the SID text {text:?}"),
+        ));
+    }
+    Ok(sid)
+}
+
+/// Build the restricted token a worker is started under.
+///
+/// The restricting SID list is the current user's own SID, `BUILTIN\Users`, and
+/// `NT AUTHORITY\RESTRICTED`: the user SID lets the worker open its pipe
+/// through the user ACE of the worker DACL (TA §57.11), `BUILTIN\Users` lets
+/// the child load its image and system libraries, and `NT AUTHORITY\RESTRICTED`
+/// lets it use the inherited desktop. When a per-lease container SID is named
+/// it is validated for format only — the system rejects AppContainer SIDs in a
+/// restricted token's restricting list.
+pub fn create_restricted_worker_token(
+    container_sid: Option<&str>,
+) -> io::Result<RestrictedWorkerToken> {
+    if let Some(sid) = container_sid {
+        validate_container_sid(sid)?;
+    }
+    let mut base: Handle = std::ptr::null_mut();
+    let access = TOKEN_DUPLICATE
+        | TOKEN_QUERY
+        | TOKEN_ASSIGN_PRIMARY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_GROUPS;
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut base) };
+    if opened == 0 || base.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let result = restricted_token_from(base);
+    unsafe {
+        CloseHandle(base);
+    }
+    result
+}
+
+fn restricted_token_from(base: Handle) -> io::Result<RestrictedWorkerToken> {
+    let user_sid = user_sid_of_token(base)?;
+    let mut converted: Vec<Psid> = Vec::new();
+    let mut entries: Vec<SidAndAttributes> = Vec::new();
+    let sid_texts: [&str; 3] = [user_sid.as_str(), BUILTIN_USERS_SID, RESTRICTED_CODE_SID];
+    for text in &sid_texts {
+        match convert_string_sid(text) {
+            Ok(sid) => {
+                converted.push(sid);
+                entries.push(SidAndAttributes { sid, attributes: 0 });
+            }
+            Err(error) => {
+                free_sids(&converted);
+                return Err(error);
+            }
+        }
+    }
+    let mut new_token: Handle = std::ptr::null_mut();
+    let ok = unsafe {
+        CreateRestrictedToken(
+            base,
+            DISABLE_MAX_PRIVILEGE,
+            0,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            entries.len() as u32,
+            if entries.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                entries.as_mut_ptr()
+            },
+            &mut new_token,
+        )
+    };
+    let error = (ok == 0).then(io::Error::last_os_error);
+    free_sids(&converted);
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if new_token.is_null() {
+        return Err(io::Error::other("the system returned no restricted token"));
+    }
+    Ok(RestrictedWorkerToken { handle: new_token })
+}
+
+fn free_sids(sids: &[Psid]) {
+    for &sid in sids {
+        unsafe {
+            LocalFree(sid);
+        }
+    }
+}
+
+/// A worker process started suspended under a restricted token, with standard
+/// input wired to a pipe the caller writes the launch token into.
+///
+/// The caller assigns [`Self::process_id`] to its [`SandboxJob`] and only then
+/// calls [`Self::resume`], so the process never executes an instruction outside
+/// the job (TA §57.11).
+pub struct WorkerChild {
+    process_id: u32,
+    process: Handle,
+    thread: Handle,
+    stdin_write: Handle,
+}
+
+impl WorkerChild {
+    /// The OS process id of the suspended child.
+    pub fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    /// Resume the child's initial thread once the child is inside its job.
+    pub fn resume(&self) -> io::Result<()> {
+        let previous = unsafe { ResumeThread(self.thread) };
+        if previous == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Write bytes to the child's standard input.
+    pub fn write_stdin(&self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut file = std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_handle(self.stdin_write as RawHandle)
+        });
+        file.write_all(bytes)?;
+        file.flush()
+    }
+
+    /// Wait for the child to exit and return its exit code.
+    pub fn wait(&self) -> Option<i32> {
+        let waited = unsafe { WaitForSingleObject(self.process, WAIT_INFINITE) };
+        if waited != 0 {
+            return None;
+        }
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0 {
+            return None;
+        }
+        Some(code as i32)
+    }
+
+    /// Terminate the child, wait for it, and return its exit code.
+    pub fn kill_and_wait(&self) -> Option<i32> {
+        unsafe {
+            TerminateProcess(self.process, 1);
+        }
+        self.wait()
+    }
+}
+
+impl Drop for WorkerChild {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.stdin_write.is_null() {
+                CloseHandle(self.stdin_write);
+            }
+            if !self.thread.is_null() {
+                CloseHandle(self.thread);
+            }
+            if !self.process.is_null() {
+                CloseHandle(self.process);
+            }
+        }
+    }
+}
+
+/// Spawn `executable` suspended under a restricted token with a cleared
+/// environment (ADR-222: the worker holds no credential or unrelated variable)
+/// and a piped standard input for the launch token.
+///
+/// Only `SYSTEMROOT`, `TEMP`, and `TMP` of the supervisor's environment are
+/// copied into the child; no argument or variable of the supervisor leaks.
+pub fn spawn_restricted_worker(
+    executable: &Path,
+    args: &[&str],
+    container_sid: Option<&str>,
+) -> io::Result<WorkerChild> {
+    let token = create_restricted_worker_token(container_sid)?;
+    let mut in_read: Handle = std::ptr::null_mut();
+    let mut in_write: Handle = std::ptr::null_mut();
+    let mut attributes = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        security_descriptor: std::ptr::null_mut(),
+        inherit_handle: 1,
+    };
+    let piped = unsafe { CreatePipe(&mut in_read, &mut in_write, &mut attributes, 0) };
+    if piped == 0 || in_read.is_null() || in_write.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let application = executable.to_string_lossy().into_owned();
+    let application_wide = to_wide(&application);
+    let mut command_line = build_command_line(&application, args);
+    let system_root = std::env::var_os("SYSTEMROOT")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
+    // The working directory must be one the restricted token can open: the
+    // supervisor's own directory is under the user profile, where the second
+    // access check (user SID, Users, Restricted) has no grant, and the child
+    // would die at startup with STATUS_ACCESS_DENIED.
+    let working_directory = to_wide(&format!("{system_root}\\System32"));
+    let mut environment: Vec<u16> = Vec::new();
+    for (name, value) in [
+        ("SYSTEMROOT", system_root.clone()),
+        (
+            "TEMP",
+            std::env::var_os("TEMP")
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+        (
+            "TMP",
+            std::env::var_os("TMP")
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+    ] {
+        let entry = format!("{name}={value}");
+        environment.extend(entry.encode_utf16());
+        environment.push(0);
+    }
+    environment.push(0);
+    let startup = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as u32,
+        reserved: std::ptr::null_mut(),
+        desktop: std::ptr::null_mut(),
+        title: std::ptr::null_mut(),
+        x: 0,
+        y: 0,
+        x_size: 0,
+        y_size: 0,
+        x_count_chars: 0,
+        y_count_chars: 0,
+        fill_attribute: 0,
+        flags: STARTF_USESTDHANDLES,
+        show_window: 0,
+        cb_reserved2: 0,
+        lp_reserved2: std::ptr::null_mut(),
+        std_input: in_read,
+        std_output: std::ptr::null_mut(),
+        std_error: std::ptr::null_mut(),
+    };
+    let mut process_info = ProcessInformation {
+        process: std::ptr::null_mut(),
+        thread: std::ptr::null_mut(),
+        process_id: 0,
+        thread_id: 0,
+    };
+    let created = unsafe {
+        CreateProcessAsUserW(
+            token.raw(),
+            application_wide.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast::<c_void>(),
+            working_directory.as_ptr(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    let error = io::Error::last_os_error();
+    unsafe {
+        CloseHandle(in_read);
+    }
+    if created == 0 || process_info.process.is_null() || process_info.thread.is_null() {
+        unsafe {
+            CloseHandle(in_write);
+        }
+        return Err(error);
+    }
+    Ok(WorkerChild {
+        process_id: process_info.process_id,
+        process: process_info.process,
+        thread: process_info.thread,
+        stdin_write: in_write,
+    })
 }
 
 fn build_command_line(program: &str, args: &[&str]) -> Vec<u16> {

@@ -623,21 +623,171 @@ pub fn preview_session(
     Ok(session)
 }
 
+/// A booted local managed emulator a preview session can bind to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedEmulator {
+    /// The device identity the device authority records for the session.
+    pub device_id: String,
+    /// The Android API level of the booted image.
+    pub api_level: u32,
+}
+
+/// Opens a managed local emulator when `preview.start` finds no live device
+/// session and the payload asks for one (`provisionManagedEmulator: true`).
+/// Injected so the provisioning path is testable and the default host path
+/// keeps its deterministic `NO_MANAGED_EMULATOR` refusal.
+pub trait ManagedEmulatorProvisioner {
+    /// Ensure the AVD exists and boot it headless, returning its device identity.
+    ///
+    /// # Errors
+    /// The message explains why the emulator could not be provisioned.
+    fn provision(
+        &mut self,
+        project_id: &str,
+        api_level: u32,
+    ) -> Result<ProvisionedEmulator, String>;
+    /// Release a managed emulator this provisioner booted for `project_id`,
+    /// returning whether one was actually released.
+    fn release(&mut self, project_id: &str) -> bool;
+}
+
+/// The default provisioner: provisions nothing, preserving the deterministic
+/// `NO_MANAGED_EMULATOR` refusal for hosts without an emulator.
+#[derive(Debug, Default)]
+pub struct NoManagedEmulatorProvisioner;
+
+impl ManagedEmulatorProvisioner for NoManagedEmulatorProvisioner {
+    fn provision(
+        &mut self,
+        _project_id: &str,
+        _api_level: u32,
+    ) -> Result<ProvisionedEmulator, String> {
+        Err("this host has no managed Android emulator provisioner".to_owned())
+    }
+
+    fn release(&mut self, _project_id: &str) -> bool {
+        false
+    }
+}
+
+/// The host provisioner: boots a `ManagedAvd` from the local Android SDK
+/// (TA §49.4) and keeps the handle alive for the preview session so the
+/// emulator process is owned by the supervisor until `preview.stop`.
+#[derive(Debug, Default)]
+pub struct LocalManagedAvdProvisioner {
+    booted: std::collections::HashMap<String, nirman_android::managed_avd::ManagedAvd>,
+}
+
+impl ManagedEmulatorProvisioner for LocalManagedAvdProvisioner {
+    fn provision(
+        &mut self,
+        project_id: &str,
+        api_level: u32,
+    ) -> Result<ProvisionedEmulator, String> {
+        if let Some(existing) = self.booted.get(project_id)
+            && let Some(serial) = existing.serial()
+        {
+            return Ok(ProvisionedEmulator {
+                device_id: serial.to_owned(),
+                api_level,
+            });
+        }
+        let sdk_root = local_android_sdk_root().ok_or_else(|| {
+            "no Android SDK found: set ANDROID_HOME or ANDROID_SDK_ROOT".to_owned()
+        })?;
+        let profile = nirman_android::managed_avd::AvdProfile::managed(
+            format!("android-{api_level}"),
+            "google_apis",
+            "x86_64",
+        );
+        let mut avd = nirman_android::managed_avd::ManagedAvd::from_sdk(
+            &sdk_root,
+            &local_avd_home(),
+            profile,
+        )
+        .map_err(|error| error.to_string())?;
+        avd.ensure_avd().map_err(|error| error.to_string())?;
+        let serial = avd
+            .boot(std::time::Duration::from_secs(300))
+            .map_err(|error| error.to_string())?
+            .to_owned();
+        self.booted.insert(project_id.to_owned(), avd);
+        Ok(ProvisionedEmulator {
+            device_id: serial,
+            api_level,
+        })
+    }
+
+    fn release(&mut self, project_id: &str) -> bool {
+        self.booted.remove(project_id).is_some()
+    }
+}
+
+fn local_android_sdk_root() -> Option<std::path::PathBuf> {
+    ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(std::path::PathBuf::from)
+        .find(|path| !path.as_os_str().is_empty() && path.is_dir())
+}
+
+fn local_avd_home() -> std::path::PathBuf {
+    if let Some(explicit) = std::env::var_os("ANDROID_AVD_HOME") {
+        return std::path::PathBuf::from(explicit);
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| std::path::PathBuf::from(home).join(".android").join("avd"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".android").join("avd"))
+}
+
+fn local_managed_avd_registry() -> &'static std::sync::Mutex<LocalManagedAvdProvisioner> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<LocalManagedAvdProvisioner>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(LocalManagedAvdProvisioner::default()))
+}
+
 /// Serve `preview.start` (BS §76.1, TA §73.3).
 pub fn start(
     ledger: &Ledger,
     project_id: &str,
     payload: &Value,
 ) -> Result<Value, CoordinationError> {
-    start_at(ledger, project_id, payload, now_epoch_seconds())
+    let mut registry = local_managed_avd_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    start_at_with(
+        ledger,
+        project_id,
+        payload,
+        now_epoch_seconds(),
+        &mut *registry,
+    )
 }
 
-/// Serve `preview.start` at `now` (epoch seconds).
+/// Serve `preview.start` at `now` (epoch seconds) without provisioning.
 pub fn start_at(
     ledger: &Ledger,
     project_id: &str,
     payload: &Value,
     now: u64,
+) -> Result<Value, CoordinationError> {
+    start_at_with(
+        ledger,
+        project_id,
+        payload,
+        now,
+        &mut NoManagedEmulatorProvisioner,
+    )
+}
+
+/// Serve `preview.start` at `now` with an explicit emulator provisioner.
+pub fn start_at_with<P: ManagedEmulatorProvisioner>(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+    now: u64,
+    provisioner: &mut P,
 ) -> Result<Value, CoordinationError> {
     let task_id = text(payload, "taskId")?.to_owned();
     let preview_revision_id = text(payload, "previewRevisionId")?.to_owned();
@@ -680,17 +830,45 @@ pub fn start_at(
     // With no such session this host cannot run a preview, and a false success
     // would present a preview that does not exist (BS §79.1).
     let device_id = optional_text(payload, "deviceId");
-    let session = live_managed_device_session(ledger, project_id, device_id, now)?.ok_or_else(
-        || CoordinationError::Capability {
-            code: "NO_MANAGED_EMULATOR",
-            message: match device_id {
-                Some(device) => format!(
-                    "the host has no live managed Android emulator session for device '{device}'"
+    let mut session = live_managed_device_session(ledger, project_id, device_id, now)?;
+    let wants_provision = payload
+        .get("provisionManagedEmulator")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if session.is_none() && wants_provision {
+        let api_level: u32 = optional_number(payload, "androidApiLevel")
+            .unwrap_or(34)
+            .try_into()
+            .unwrap_or(34);
+        let provisioned = provisioner
+            .provision(project_id, api_level)
+            .map_err(|message| CoordinationError::Capability {
+                code: "MANAGED_EMULATOR_UNAVAILABLE",
+                message: format!(
+                    "the managed Android emulator could not be provisioned: {message}"
                 ),
-                None => "the host has no live managed Android emulator session".to_owned(),
-            },
+            })?;
+        let record_session = ManagedDeviceSession {
+            project_id: project_id.to_owned(),
+            emulator_session_id: format!("managed-emulator-{}-{now}", provisioned.device_id),
+            device_id: provisioned.device_id,
+            api_level: provisioned.api_level,
+            started_at: now,
+            ended_at: None,
+        };
+        record_managed_device_session(ledger, &record_session)
+            .map_err(CoordinationError::Ledger)?;
+        session = Some(record_session);
+    }
+    let session = session.ok_or_else(|| CoordinationError::Capability {
+        code: "NO_MANAGED_EMULATOR",
+        message: match device_id {
+            Some(device) => format!(
+                "the host has no live managed Android emulator session for device '{device}'"
+            ),
+            None => "the host has no live managed Android emulator session".to_owned(),
         },
-    )?;
+    })?;
     if session.emulator_session_id.trim().is_empty() {
         return Err(CoordinationError::Capability {
             code: "NO_MANAGED_EMULATOR",
@@ -840,15 +1018,41 @@ pub fn stop(
     project_id: &str,
     payload: &Value,
 ) -> Result<Value, CoordinationError> {
-    stop_at(ledger, project_id, payload, now_epoch_seconds())
+    let mut registry = local_managed_avd_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stop_at_with(
+        ledger,
+        project_id,
+        payload,
+        now_epoch_seconds(),
+        &mut *registry,
+    )
 }
 
-/// Serve `preview.stop` at `now` (epoch seconds).
+/// Serve `preview.stop` at `now` (epoch seconds) without releasing emulators.
 pub fn stop_at(
     ledger: &Ledger,
     project_id: &str,
     payload: &Value,
     now: u64,
+) -> Result<Value, CoordinationError> {
+    stop_at_with(
+        ledger,
+        project_id,
+        payload,
+        now,
+        &mut NoManagedEmulatorProvisioner,
+    )
+}
+
+/// Serve `preview.stop` at `now` with an explicit emulator provisioner.
+pub fn stop_at_with<P: ManagedEmulatorProvisioner>(
+    ledger: &Ledger,
+    project_id: &str,
+    payload: &Value,
+    now: u64,
+    provisioner: &mut P,
 ) -> Result<Value, CoordinationError> {
     let task_id = text(payload, "taskId")?.to_owned();
     let mut record = preview_session(ledger, project_id, &task_id)?.ok_or_else(|| {
@@ -905,6 +1109,10 @@ pub fn stop_at(
         coordinator.execution_truth(),
         now,
     )?;
+    if provisioner.release(project_id) {
+        end_managed_device_session(ledger, project_id, &record.emulator_session_id, now)
+            .map_err(CoordinationError::Ledger)?;
+    }
     Ok(json!({
         "preview": record.view(coordinator.execution_truth()),
         "stoppedLaunchSessionId": stopped.launch_session_id,
@@ -1323,7 +1531,7 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
         },
     )?;
 
-    record_device_observation(
+    let running = record_device_observation(
         ledger,
         project_id,
         task_id,
@@ -1333,7 +1541,152 @@ pub fn execute_device_pipeline_with<A: AndroidDeviceAdapter>(
             application_state_fingerprint: launch_obs.application_state_fingerprint,
         },
         now,
+    )?;
+    record_runtime_validation_gates(
+        ledger,
+        project_id,
+        task_id,
+        preview_revision_id,
+        package_id,
+        &running,
+        adapter,
+    )?;
+    Ok(running)
+}
+
+/// The three post-launch gate stages of TA §84.1 that only an observation of
+/// the running app can satisfy. Each probe drives the device adapter and
+/// records the true outcome as an `EvidenceRecord` and a `BuildGateRecord`;
+/// a failed probe is recorded FAILED, never skipped or reported VERIFIED.
+fn record_runtime_validation_gates<A: AndroidDeviceAdapter>(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+    preview_revision_id: &str,
+    package_id: &str,
+    running: &PreviewSessionRecord,
+    adapter: &mut A,
+) -> Result<(), CoordinationError> {
+    let stamp = now_epoch_seconds().saturating_mul(1000).max(1);
+    let (runtime_passed, runtime_operation) = match adapter.capture_screenshot() {
+        Ok(shot) => (
+            !shot.screenshot_ref.trim().is_empty(),
+            format!("device.screenshot:{preview_revision_id}"),
+        ),
+        Err(_) => (false, format!("device.screenshot:{preview_revision_id}")),
+    };
+    record_runtime_gate(
+        ledger,
+        project_id,
+        task_id,
+        running,
+        GateStage::RuntimeValidation,
+        runtime_passed,
+        &runtime_operation,
+        stamp,
+    )?;
+
+    let (platform_passed, platform_operation) = match adapter.send_to_background(package_id, 500) {
+        Ok(result) => (
+            result.process_survived,
+            format!("device.background:{package_id}"),
+        ),
+        Err(_) => (false, format!("device.background:{package_id}")),
+    };
+    record_runtime_gate(
+        ledger,
+        project_id,
+        task_id,
+        running,
+        GateStage::PlatformSpecificValidation,
+        platform_passed,
+        &platform_operation,
+        stamp,
+    )?;
+
+    let (recovery_passed, recovery_operation) = match adapter.reload() {
+        Ok(result) => (result.reloaded, format!("device.reload:{package_id}")),
+        Err(_) => (false, format!("device.reload:{package_id}")),
+    };
+    record_runtime_gate(
+        ledger,
+        project_id,
+        task_id,
+        running,
+        GateStage::RecoveryValidation,
+        recovery_passed,
+        &recovery_operation,
+        stamp,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_runtime_gate(
+    ledger: &Ledger,
+    project_id: &str,
+    task_id: &str,
+    running: &PreviewSessionRecord,
+    stage: GateStage,
+    passed: bool,
+    operation: &str,
+    stamp: u64,
+) -> Result<(), CoordinationError> {
+    let mint = ledger.projection_revision(project_id)?;
+    let evidence_id = format!("evidence-{}-{task_id}-{mint}", stage.as_str());
+    let mut evidence = EvidenceRecord::from_observation(
+        EvidenceId::new(evidence_id),
+        TaskId::new(task_id),
+        task_id,
+        EvidenceType::DeviceResult,
+        CommandOrSource::command(operation.to_owned()),
+        if passed {
+            EvidenceResult::Passed
+        } else {
+            EvidenceResult::Failed
+        },
+        EvidenceCaptureContext::new(
+            format!("device.{}:{stamp}", stage.as_str()),
+            format!("preview.{}:{}", stage.as_str(), running.preview_revision_id),
+            running.emulator_session_id.clone(),
+            running.request.project_revision_id.clone(),
+            "nirman-preview-device-1",
+            running.artifact_fingerprint.clone(),
+        ),
     )
+    .map_err(|error| CoordinationError::Conflict {
+        code: "EVIDENCE_CAPTURE_REFUSED",
+        message: error.to_string(),
+    })?;
+    evidence.environment_identity_id = Some(running.device_id.clone());
+    evidence.captured_at = stamp;
+    record_evidence(ledger, project_id, &evidence, EvidenceProvenance::Observed).map_err(
+        |error| CoordinationError::Conflict {
+            code: "EVIDENCE_RECORD_FAILED",
+            message: error.to_string(),
+        },
+    )?;
+    let gate_mint = ledger.projection_revision(project_id)?;
+    ledger.record_build_gate(
+        project_id,
+        task_id,
+        &BuildGateRecord {
+            gate_id: format!("gate-{}-{task_id}-{gate_mint}", stage.as_str()),
+            stage,
+            platform: "android".to_owned(),
+            environment_id: running.device_id.clone(),
+            revision: running.request.project_revision_id.clone(),
+            command_or_operation_ref: operation.to_owned(),
+            evidence_ids: vec![evidence.evidence_id.clone()],
+            result: if passed {
+                ValidationOutcome::Verified
+            } else {
+                ValidationOutcome::Failed
+            },
+            recorded_at: stamp,
+        },
+    )?;
+    Ok(())
 }
 
 /// The safe text of a coordination error, `CODE: message`.
@@ -3039,7 +3392,11 @@ mod tests {
             nirman_android::device::DeviceReloadResult,
             nirman_android::device::DeviceAdapterError,
         > {
-            unreachable!()
+            Ok(nirman_android::device::DeviceReloadResult {
+                observation: self.obs.clone(),
+                reloaded: true,
+                reload_timestamp: 1_017_000,
+            })
         }
         fn interact(
             &mut self,
@@ -3076,7 +3433,12 @@ mod tests {
             nirman_android::device::DeviceBackgroundResult,
             nirman_android::device::DeviceAdapterError,
         > {
-            unreachable!()
+            Ok(nirman_android::device::DeviceBackgroundResult {
+                observation: self.obs.clone(),
+                process_survived: true,
+                resumed_activity: "com.example.app/.MainActivity".to_owned(),
+                screenshot_ref: "screenshot-ref-1".to_owned(),
+            })
         }
         fn seed_clock(
             &mut self,
@@ -3122,7 +3484,13 @@ mod tests {
             nirman_android::device::ScreenshotResult,
             nirman_android::device::DeviceAdapterError,
         > {
-            unreachable!()
+            Ok(nirman_android::device::ScreenshotResult {
+                observation: self.obs.clone(),
+                screenshot_id: "screenshot-1".to_owned(),
+                screenshot_ref: "screenshot-ref-1".to_owned(),
+                captured_at: 1_018_000,
+                device_state_fingerprint: "device-fp-1".to_owned(),
+            })
         }
         fn capture_ui_hierarchy(
             &mut self,
@@ -3240,6 +3608,106 @@ mod tests {
                 .iter()
                 .any(|g| g.stage == GateStage::Launch && g.is_verified_with_evidence())
         );
+    }
+
+    struct FakeProvisioner {
+        result: Result<ProvisionedEmulator, String>,
+    }
+
+    impl ManagedEmulatorProvisioner for FakeProvisioner {
+        fn provision(
+            &mut self,
+            _project_id: &str,
+            _api_level: u32,
+        ) -> Result<ProvisionedEmulator, String> {
+            self.result.clone()
+        }
+
+        fn release(&mut self, _project_id: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn preview_start_provisions_a_managed_emulator_when_none_is_live() {
+        let ledger = Ledger::open_in_memory().expect("ledger");
+        TaskScheduler::new(&ledger)
+            .start(PROJECT, TASK, "build a notes app")
+            .expect("task");
+        let mut provisioner = FakeProvisioner {
+            result: Ok(ProvisionedEmulator {
+                device_id: "emulator-7".to_owned(),
+                api_level: 34,
+            }),
+        };
+        let mut payload = start_payload("preview-rev-1");
+        payload["provisionManagedEmulator"] = json!(true);
+        start_at_with(&ledger, PROJECT, &payload, 1_010, &mut provisioner)
+            .expect("preview starts on the provisioned emulator");
+        let sessions = managed_device_sessions(&ledger, PROJECT).expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].device_id, "emulator-7");
+        assert_eq!(sessions[0].api_level, 34);
+    }
+
+    #[test]
+    fn preview_start_reports_an_unprovisionable_emulator_as_unavailable() {
+        let ledger = Ledger::open_in_memory().expect("ledger");
+        TaskScheduler::new(&ledger)
+            .start(PROJECT, TASK, "build a notes app")
+            .expect("task");
+        let mut provisioner = FakeProvisioner {
+            result: Err("no Android SDK found".to_owned()),
+        };
+        let mut payload = start_payload("preview-rev-1");
+        payload["provisionManagedEmulator"] = json!(true);
+        let error = start_at_with(&ledger, PROJECT, &payload, 1_010, &mut provisioner)
+            .expect_err("no emulator means no preview");
+        assert_eq!(error.code(), "MANAGED_EMULATOR_UNAVAILABLE");
+    }
+
+    #[test]
+    fn post_launch_runtime_gates_are_recorded_verified_with_evidence() {
+        let (ledger, session) = fixture();
+        start_at(&ledger, PROJECT, &start_payload("preview-rev-1"), 1_010).expect("started");
+        let mut adapter = FakeDeviceAdapter::new();
+        let descriptor = DeviceDescriptor {
+            device_id: session.device_id.clone(),
+            kind: nirman_android::device::DeviceKind::Emulator,
+            api_level: Some(34),
+            abi_family: Some(nirman_android::device::AbiFamily::X86_64),
+            form_factor: "phone".to_owned(),
+        };
+        execute_device_pipeline_with(
+            &ledger,
+            PROJECT,
+            TASK,
+            "preview-rev-1",
+            &mut adapter,
+            descriptor,
+            "/tmp/app-debug.apk",
+            "com.example.app",
+            ".MainActivity",
+            1_016,
+        )
+        .expect("device pipeline");
+
+        let gates = ledger
+            .list_build_gates(PROJECT, TASK, Some("project-rev-1"))
+            .expect("gates");
+        for stage in [
+            GateStage::RuntimeValidation,
+            GateStage::PlatformSpecificValidation,
+            GateStage::RecoveryValidation,
+        ] {
+            assert!(
+                gates
+                    .iter()
+                    .any(|g| g.stage == stage && g.is_verified_with_evidence()),
+                "stage {} must be recorded VERIFIED with evidence",
+                stage.as_str()
+            );
+        }
     }
 
     #[test]

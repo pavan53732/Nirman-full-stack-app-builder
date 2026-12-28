@@ -166,6 +166,22 @@ pub struct ValidationPlan {
     pub stop_conditions: Vec<String>,
     /// `evidence_requirements` field of the canonical record.
     pub evidence_requirements: Vec<String>,
+    /// `program` field of the canonical record: the executable program of the
+    /// check this plan declares; empty leaves the command to the request.
+    #[serde(default)]
+    pub program: String,
+    /// `args` field of the canonical record: the argument vector passed to
+    /// `program`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// `expected_outcome` field of the canonical record: `success` (exit zero,
+    /// also the empty default) or `failure` (non-zero exit).
+    #[serde(default)]
+    pub expected_outcome: String,
+    /// `owner` field of the canonical record: the authority or task scope that
+    /// owns the declared check.
+    #[serde(default)]
+    pub owner: String,
     /// `check_bindings` field of the canonical record: one
     /// `ValidationCheckBinding` JSON record per mandatory check.
     pub check_bindings: Vec<String>,
@@ -449,11 +465,19 @@ mod tests {
             resource_reservations: vec![],
             stop_conditions: vec![],
             evidence_requirements: vec![],
+            program: "gradlew".into(),
+            args: vec!["assembleDebug".into()],
+            expected_outcome: "success".into(),
+            owner: "android.build".into(),
             check_bindings: vec![],
             unresolved_mandatory_checks: vec!["build".into()],
         };
         let json = serde_json::to_value(&plan).unwrap();
         assert_eq!(json["plan_id"], "p");
+        assert_eq!(json["program"], "gradlew");
+        assert_eq!(json["args"][0], "assembleDebug");
+        assert_eq!(json["expected_outcome"], "success");
+        assert_eq!(json["owner"], "android.build");
         assert_eq!(json["unresolved_mandatory_checks"][0], "build");
         assert!(plan.has_unresolved_mandatory_checks());
         assert_eq!(

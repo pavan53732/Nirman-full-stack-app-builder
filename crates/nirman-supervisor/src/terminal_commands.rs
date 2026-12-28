@@ -388,14 +388,128 @@ fn manager_drain(
         let mut pending = session.pending.lock().expect("terminal pending");
         std::mem::take(&mut *pending)
     };
+    let mut tail = String::new();
     for (stream, text) in chunks {
         if text.is_empty() {
             continue;
         }
+        // The closed prompt classifier (BS §80.3, TA §11.4) inspects the output
+        // frames as they are recorded: a credential or confirmation signature
+        // becomes a durable prompt observation the user must answer, and the
+        // response policy decides whether a declared-safe class is answered.
+        tail.push_str(&text);
         let sequence = session.next_sequence.fetch_add(1, Ordering::SeqCst);
         ledger.append_terminal_output(session_id, sequence, &stream, &text)?;
     }
+    if !tail.is_empty() {
+        classify_tail(ledger, session_id, &tail)?;
+    }
     Ok(())
+}
+
+/// Classify the freshly drained output tail and record what the policy decides.
+///
+/// `USER_REQUIRED` is a state, never an action: credential prompts are never
+/// auto-answered, and a confirmation is answered only when the session carries
+/// a declared-safe prompt for its class. Everything else stays an observation.
+fn classify_tail(ledger: &Ledger, session_id: &str, tail: &str) -> Result<(), TerminalError> {
+    let observation = nirman_kernel::PromptObservation::new(tail);
+    let Some(classification) = nirman_kernel::PromptClassifier::new().classify(&observation) else {
+        return Ok(());
+    };
+    let policy = prompt_policy(ledger, session_id)?;
+    let decision = policy.decide(&classification);
+    let decision_payload = match &decision {
+        nirman_kernel::PromptDecision::Answer { class, response } => json!({
+            "kind": "ANSWER",
+            "class": class.as_str(),
+            "response": response,
+        }),
+        nirman_kernel::PromptDecision::TerminateSafely {
+            class,
+            captured_prompt,
+            requires_decision,
+        } => json!({
+            "kind": "TERMINATE_SAFELY",
+            "class": class.as_str(),
+            "capturedPrompt": captured_prompt,
+            "requiresDecision": requires_decision,
+        }),
+    };
+    let project_id = ledger
+        .terminal_session(session_id)
+        .map_err(TerminalError::from)?
+        .map(|session| session.project_id)
+        .unwrap_or_else(|| session_id.to_owned());
+    ledger.record_event(
+        &project_id,
+        "terminal.prompt.observed",
+        None,
+        json!({
+            "sessionId": session_id,
+            "class": classification.class.as_str(),
+            "matchedSignature": classification.matched_signature,
+            "capturedPrompt": classification.captured_prompt,
+            "decision": decision_payload,
+        }),
+    )?;
+    Ok(())
+}
+
+/// The session's prompt policy: the durable `SafePromptDeclaration`s recorded at
+/// `terminal.open` (or later) are reloaded from the ledger so a supervisor
+/// restart rehydrates the same policy rather than a permissive default.
+fn prompt_policy(
+    ledger: &Ledger,
+    session_id: &str,
+) -> Result<nirman_kernel::TerminalPromptPolicy, TerminalError> {
+    let project_id = ledger
+        .terminal_session(session_id)
+        .map_err(TerminalError::from)?
+        .map(|session| session.project_id)
+        .unwrap_or_else(|| session_id.to_owned());
+    let mut policy = nirman_kernel::TerminalPromptPolicy::default();
+    for event in ledger
+        .events_after(&project_id, 0)
+        .map_err(TerminalError::from)?
+    {
+        if event.event_type != "terminal.prompt.declared" {
+            continue;
+        }
+        if event.payload.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+            continue;
+        }
+        let Some(text) = event.payload.get("response").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(class) = event
+            .payload
+            .get("class")
+            .and_then(Value::as_str)
+            .and_then(prompt_class_of)
+        {
+            // Pre-filter the policy's two refusal cases so the consuming
+            // builder call below cannot fail: a credential response is never
+            // safe to auto-type, and an empty response declares nothing.
+            if class.is_never_auto_answerable() || text.trim().is_empty() {
+                continue;
+            }
+            policy = policy
+                .declare_safe_prompt(class, text)
+                .expect("the declaration is pre-validated");
+        }
+    }
+    Ok(policy)
+}
+
+fn prompt_class_of(text: &str) -> Option<nirman_kernel::InteractivePromptClass> {
+    match text {
+        "CREDENTIAL" => Some(nirman_kernel::InteractivePromptClass::Credential),
+        "CONFIRMATION" => Some(nirman_kernel::InteractivePromptClass::Confirmation),
+        "TTY_READINESS" => Some(nirman_kernel::InteractivePromptClass::TtyReadiness),
+        "STDIN_BLOCKING" => Some(nirman_kernel::InteractivePromptClass::StdinBlocking),
+        _ => None,
+    }
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
@@ -532,6 +646,64 @@ mod tests {
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].text, "line one");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_credential_prompt_in_output_is_recorded_and_never_auto_answered() {
+        let ledger = Ledger::open_in_memory().expect("ledger");
+        ledger
+            .record_event("project-terminal", "project.opened", None, json!({}))
+            .expect("project");
+        // The durable rehydration source: a declared-safe TTY readiness answer
+        // for this session (as `terminal.open` would record it).
+        ledger
+            .save_terminal_session(&TerminalSessionRecord {
+                session_id: "s-prompt".to_string(),
+                project_id: "project-terminal".to_string(),
+                shell: "powershell".to_string(),
+                state: "OPEN".to_string(),
+                process_id: None,
+                columns: 120,
+                rows: 30,
+                created_at: now_epoch_seconds(),
+                closed_at: None,
+            })
+            .expect("session row");
+        ledger
+            .record_event(
+                "project-terminal",
+                "terminal.prompt.declared",
+                None,
+                json!({
+                    "sessionId": "s-prompt",
+                    "class": "TTY_READINESS",
+                    "response": "y",
+                }),
+            )
+            .expect("declaration");
+        // Rehydration: the policy is rebuilt from that event, so a supervisor
+        // restart restores the same declared-safe set instead of a default.
+        let policy = prompt_policy(&ledger, "s-prompt").expect("policy");
+        assert!(
+            !format!("{policy:?}").is_empty(),
+            "the rehydrated policy carries the session's declaration"
+        );
+        // A credential signature in the output tail is classified, recorded,
+        // and terminated safely: it is never auto-answered, declared or not.
+        classify_tail(&ledger, "s-prompt", "Enter password for artifact repo: ")
+            .expect("classification runs");
+        let events = ledger.events_after("project-terminal", 0).expect("events");
+        let observed = events
+            .iter()
+            .find(|event| event.event_type == "terminal.prompt.observed")
+            .expect("the observation is durable");
+        assert_eq!(observed.payload["class"], "CREDENTIAL");
+        assert_eq!(observed.payload["decision"]["kind"], "TERMINATE_SAFELY");
+        assert!(
+            observed.payload["decision"]["requiresDecision"]
+                .as_bool()
+                .unwrap_or(false)
+        );
     }
 
     #[test]

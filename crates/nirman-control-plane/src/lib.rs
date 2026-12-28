@@ -9,6 +9,9 @@
 //! - [`RecoveryAuthority`]: proposes post-restart recovery steps; never commits.
 //! - [`TaskScheduler`]: task admission, execution start, pause, resume, cancel,
 //!   dependency-aware ready sets, and atomic worker claims.
+//! - [`CheckpointManager`]: the durable checkpoint rows and rollback records.
+//! - [`ConstructionTransactionManager`]: the only committer of construction
+//!   transactions, the atomic mutation-reporting units (TA §45.3, §87.1).
 //! - [`Ledger`]: the SQLite execution ledger (TA §57.5) holding tasks, session
 //!   rows, transitions, events, checkpoints, idempotent command results,
 //!   provider records, the derived continuity projection, dependency edges,
@@ -18,7 +21,7 @@
 //!   projection (BS §77).
 //!
 //! The remaining components the technical architecture assigns to this crate
-//! (`WorkerRegistry`, `ConstructionTransactionManager`, `LeaseManager`,
+//! (`WorkerRegistry`, `LeaseManager`,
 //! `CheckpointManager`, `ToolBroker`, `TerminalSupervisor`, `UpdateController`,
 //! `ResourceIntegrityAuthority`, `ConversationContinuationResolver`) are not
 //! implemented here yet.
@@ -30,6 +33,7 @@ pub mod approval_store;
 pub mod capacity;
 pub mod change_intelligence;
 pub mod checkpoint;
+pub mod construction;
 pub mod continuation;
 pub mod continuity;
 pub mod conversation;
@@ -60,6 +64,7 @@ pub use change_intelligence::{
     ledger_timestamp, schedule_change_recovery,
 };
 pub use checkpoint::{CheckpointManager, FileCheckpoint, TaskCheckpoint};
+pub use construction::{ConstructionTransaction, ConstructionTransactionManager};
 pub use continuation::{
     ContinuationAttempt, ContinuationBasis, ContinuationDefect, ContinuationError,
     ContinuationGate, ContinuationRequest, ContinuationSource, ContinuationSubject,
