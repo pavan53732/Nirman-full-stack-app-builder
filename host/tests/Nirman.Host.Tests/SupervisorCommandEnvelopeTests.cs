@@ -231,8 +231,8 @@ public sealed class SupervisorCommandEnvelopeTests
     [InlineData("worker.handoff.acknowledge", true)]
     [InlineData("worker.reconcile", true)]
     [InlineData("worker.step", true)]
-    [InlineData("conversation.continue", false)]
-    [InlineData("task.submit_instruction", false)]
+    [InlineData("conversation.continue", true)]
+    [InlineData("task.submit_instruction", true)]
     [InlineData("made.up", false)]
     public void A_command_is_servable_only_when_the_supervisor_has_a_handler(string kind, bool expected)
     {
@@ -243,12 +243,11 @@ public sealed class SupervisorCommandEnvelopeTests
     [Fact]
     public void The_availability_split_matches_the_supervisors_disposition()
     {
-        // crates/nirman-supervisor/src/orchestration.rs serves every kind except
-        // the two the Rust registry-coverage test names as unavailable.
-        Assert.Equal(33, CommandAvailabilityCatalog.ServedCount);
-        Assert.Equal(2, CommandAvailabilityCatalog.UnavailableCount);
-        Assert.Equal(
-            new[] { "conversation.continue", "task.submit_instruction" },
+        // crates/nirman-supervisor/src/orchestration.rs serves every registered
+        // kind, including conversation.continue and task.submit_instruction.
+        Assert.Equal(35, CommandAvailabilityCatalog.ServedCount);
+        Assert.Equal(0, CommandAvailabilityCatalog.UnavailableCount);
+        Assert.Empty(
             CommandAvailabilityCatalog.All
                 .Where(entry => !entry.IsServable)
                 .Select(entry => entry.CommandKind));
@@ -264,20 +263,20 @@ public sealed class SupervisorCommandEnvelopeTests
         Assert.Equal("worker runtime", CommandAvailabilityCatalog.Resolve("worker.step")!.Handler);
         Assert.Equal("android workflow", CommandAvailabilityCatalog.Resolve("android.synthesis.build")!.Handler);
         Assert.Equal("terminal supervisor", CommandAvailabilityCatalog.Resolve("terminal.open")!.Handler);
+        Assert.Equal("conversation continuation resolver", CommandAvailabilityCatalog.Resolve("conversation.continue")!.Handler);
+        Assert.Equal("task instruction store", CommandAvailabilityCatalog.Resolve("task.submit_instruction")!.Handler);
     }
 
     [Fact]
-    public void An_unavailable_command_names_the_supervisors_reason()
+    public void No_registered_command_kind_is_unavailable_in_this_build()
     {
-        var reason = CommandAvailabilityCatalog.UnavailableReason("conversation.continue");
-        var instruction = CommandAvailabilityCatalog.UnavailableReason("task.submit_instruction");
+        foreach (var entry in CommandAvailabilityCatalog.All)
+        {
+            Assert.True(entry.IsServable);
+            Assert.Null(entry.Reason);
+            Assert.Null(CommandAvailabilityCatalog.UnavailableReason(entry.CommandKind));
+        }
 
-        Assert.NotNull(reason);
-        Assert.Contains("durable conversation store", reason, StringComparison.Ordinal);
-        Assert.NotNull(instruction);
-        Assert.Contains("task.start carries the goal", instruction, StringComparison.Ordinal);
-        Assert.Null(CommandAvailabilityCatalog.UnavailableReason("preview.start"));
-        Assert.Null(CommandAvailabilityCatalog.UnavailableReason("task.start"));
         Assert.Null(CommandAvailabilityCatalog.UnavailableReason("made.up"));
     }
 

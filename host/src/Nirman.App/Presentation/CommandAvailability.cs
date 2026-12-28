@@ -47,10 +47,9 @@ public sealed record CommandAvailability(
 /// absent from <see cref="CommandRegistry.All"/> is never shown.
 /// </para>
 /// <para>
-/// The supervisor serves thirty-three of the thirty-five kinds and refuses two,
-/// each with its own reason: <c>conversation.continue</c> and
-/// <c>task.submit_instruction</c>. A reason below is the supervisor's own
-/// wording, so a disabled control explains exactly what the supervisor said.
+/// The supervisor serves all thirty-five kinds: <c>conversation.continue</c>
+/// resolves the durable conversation and <c>task.submit_instruction</c> records
+/// a durable instruction, so no canonical command is refused by this build.
 /// </para>
 /// </summary>
 public static class CommandAvailabilityCatalog
@@ -70,6 +69,8 @@ public static class CommandAvailabilityCatalog
     private const string PreviewPromotionHandler = "preview promotion gate";
     private const string WorkerRuntimeHandler = "worker runtime";
     private const string TerminalSupervisorHandler = "terminal supervisor";
+    private const string ConversationContinuationHandler = "conversation continuation resolver";
+    private const string TaskInstructionHandler = "task instruction store";
 
     private static readonly Dictionary<string, string> ServedHandlers =
         new(StringComparer.Ordinal)
@@ -79,6 +80,8 @@ public static class CommandAvailabilityCatalog
             ["task.pause"] = SchedulerHandler,
             ["task.resume"] = SchedulerHandler,
             ["task.cancel"] = SchedulerHandler,
+            ["conversation.continue"] = ConversationContinuationHandler,
+            ["task.submit_instruction"] = TaskInstructionHandler,
             ["connection.reconnect"] = ReplayHandler,
             ["workspace.apply_patch"] = ToolBrokerHandler,
             ["validation.run"] = ToolBrokerHandler,
@@ -107,15 +110,6 @@ public static class CommandAvailabilityCatalog
             ["terminal.output"] = TerminalSupervisorHandler,
             ["terminal.resize"] = TerminalSupervisorHandler,
             ["terminal.close"] = TerminalSupervisorHandler,
-        };
-
-    private static readonly Dictionary<string, string> UnavailableReasons =
-        new(StringComparer.Ordinal)
-        {
-            ["conversation.continue"] =
-                "this build has no durable conversation store to resolve the continuation against",
-            ["task.submit_instruction"] =
-                "this build has no task-instruction use case; task.start carries the goal",
         };
 
     /// <summary>
@@ -166,7 +160,5 @@ public static class CommandAvailabilityCatalog
                 spec.Kind,
                 CommandAvailabilityState.Unavailable,
                 "none",
-                UnavailableReasons.TryGetValue(spec.Kind, out var reason)
-                    ? reason
-                    : "this build does not serve the command yet");
+                "this build does not serve the command yet");
 }

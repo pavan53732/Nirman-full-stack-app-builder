@@ -103,6 +103,24 @@ fn invalid(code: &'static str, message: impl Into<String>) -> ToolError {
     }
 }
 
+/// Whether an environment variable name is secret-bearing and is therefore
+/// removed from the environment of every spawned tool command.
+fn is_secret_environment_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+        "COOKIE",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+}
+
 fn denied(code: &'static str, message: impl Into<String>) -> ToolError {
     ToolError::Denied {
         code,
@@ -504,20 +522,45 @@ impl<'a> ToolBroker<'a> {
         let project = self.project_of(task_id)?;
         let started = Instant::now();
 
-        let mut child = Command::new(program)
+        // The command runs inside a sandbox job and never sees the
+        // supervisor's secret-bearing environment variables: it starts
+        // suspended, is assigned to the job, and only then is resumed
+        // (TA §57.11).
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(&working_directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            for (name, _) in std::env::vars_os() {
+                if let Some(name) = name.to_str() {
+                    if is_secret_environment_name(name) {
+                        command.env_remove(name);
+                    }
+                }
+            }
+            command.creation_flags(0x0800_0000 | nirman_supervisor::win32_pipe::CREATE_SUSPENDED);
+        }
+        #[cfg(windows)]
+        let sandbox_job = nirman_supervisor::win32_pipe::SandboxJob::create(
+            nirman_policy::SandboxProfile::RestrictedProcess,
+        )?;
+        let mut child = command.spawn()?;
         #[cfg(windows)]
         let _sandbox_job = {
-            let job = nirman_supervisor::win32_pipe::SandboxJob::create(
-                nirman_policy::SandboxProfile::RestrictedProcess,
-            )?;
-            let _ = job.assign_pid(child.id());
-            job
+            let contained = sandbox_job
+                .assign_pid(child.id())
+                .and_then(|()| nirman_supervisor::win32_pipe::resume_suspended_process(child.id()));
+            if let Err(error) = contained {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+            sandbox_job
         };
         let stdout = child.stdout.take().map(read_stream_in_thread);
         let stderr = child.stderr.take().map(read_stream_in_thread);

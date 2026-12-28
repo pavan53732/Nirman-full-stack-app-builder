@@ -112,6 +112,14 @@ public sealed class DurableEventProjectionTests
     /// <summary>the <c>validation.completed</c> payload of <c>tools.rs</c>.</summary>
     private const string ValidationCompleted =
         """
+        {"classification":"PASSED","program":"gradlew","argumentCount":1,"exitCode":0,"timedOut":false,
+        "validationResultId":"validation-1","outcome":"VERIFIED","evidenceId":"evidence-install",
+        "evidenceIds":["evidence-install"],"freshness":"FRESH"}
+        """;
+
+    /// <summary>a validation result without evidence links, as older supervisor payloads carried.</summary>
+    private const string ValidationCompletedWithoutEvidence =
+        """
         {"classification":"PASSED","program":"gradlew","argumentCount":1,"exitCode":0,"timedOut":false}
         """;
 
@@ -530,7 +538,7 @@ public sealed class DurableEventProjectionTests
     {
         var reducer = Applied(
             Event(1, "evidence.recorded", EvidenceRecorded),
-            Event(2, "validation.completed", ValidationCompleted));
+            Event(2, "validation.completed", ValidationCompletedWithoutEvidence));
 
         var payload = reducer.LatestPayload(EventProjectionKind.Evidence) ?? default;
         var steps = EvidenceChainProjection.Read(payload.GetProperty("steps"), out _);
@@ -539,6 +547,8 @@ public sealed class DurableEventProjectionTests
         Assert.Equal(EvidenceChainStage.EvidenceRecord, steps[0].Stage);
         Assert.Equal(EvidenceChainStage.ValidationResult, steps[1].Stage);
         Assert.Contains("PASSED", steps[1].Summary, StringComparison.Ordinal);
+        Assert.Equal("validation.completed:2", steps[1].Id);
+        Assert.False(steps[1].IsFresh);
 
         var view = EvidenceChainProjection.Build(steps);
         Assert.False(view.CanSupportCompletion);
@@ -551,6 +561,51 @@ public sealed class DurableEventProjectionTests
         Assert.Contains(
             reducer.Problems,
             problem => problem.Contains("OBSERVATION", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_validation_result_carries_its_id_outcome_freshness_and_evidence_links()
+    {
+        var reducer = Applied(
+            Event(1, "evidence.recorded", EvidenceRecorded),
+            Event(2, "validation.completed", ValidationCompleted));
+
+        var payload = reducer.LatestPayload(EventProjectionKind.Evidence) ?? default;
+        var steps = EvidenceChainProjection.Read(payload.GetProperty("steps"), out var problems);
+
+        Assert.Empty(problems);
+        var validation = Assert.Single(steps, step => step.Stage == EvidenceChainStage.ValidationResult);
+        Assert.Equal("validation-1", validation.Id);
+        Assert.Equal("FRESH", validation.Freshness);
+        Assert.True(validation.IsFresh);
+        Assert.Contains("VERIFIED", validation.Summary, StringComparison.Ordinal);
+        Assert.Equal(["evidence-install"], validation.Dependencies);
+        Assert.DoesNotContain(
+            reducer.Problems,
+            problem => problem.Contains("without an evidence dependency", StringComparison.Ordinal));
+
+        var view = EvidenceChainProjection.Build(steps);
+        Assert.False(view.CanSupportCompletion);
+    }
+
+    [Fact]
+    public void A_stale_validation_result_is_not_fresh_and_names_its_invalidation()
+    {
+        var stale = """
+            {"classification":"PASSED","program":"gradlew","argumentCount":1,"exitCode":0,"timedOut":false,
+            "validationResultId":"validation-2","outcome":"VERIFIED","evidenceIds":["evidence-install"],
+            "freshness":"STALE"}
+            """;
+        var reducer = Applied(
+            Event(1, "evidence.recorded", EvidenceRecorded),
+            Event(2, "validation.completed", stale));
+
+        var payload = reducer.LatestPayload(EventProjectionKind.Evidence) ?? default;
+        var steps = EvidenceChainProjection.Read(payload.GetProperty("steps"), out _);
+
+        var validation = Assert.Single(steps, step => step.Stage == EvidenceChainStage.ValidationResult);
+        Assert.False(validation.IsFresh);
+        Assert.Equal("STALE", validation.Freshness);
     }
 
     [Fact]

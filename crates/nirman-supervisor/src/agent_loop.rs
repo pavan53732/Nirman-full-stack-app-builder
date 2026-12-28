@@ -1,9 +1,11 @@
-//! The bounded single-worker agent cycle behind `agent.loop.run`
+//! The single-worker agent cycle behind `agent.loop.run`
 //! (TA §3.5, §57.11; milestone M5 work item 10).
 //!
 //! One command hosts one worker attempt: it spawns `NirmanWorker.exe` through
 //! [`WorkerHostTransport`], admits the `HELLO`/`WELCOME` handshake, delivers
-//! one `CYCLE_INPUT`, and then serves a bounded number of worker messages.
+//! one `CYCLE_INPUT`, and then serves worker messages until the worker ends,
+//! the user cancels, or the worker goes stale — process-liveness conditions
+//! only, never a consumption budget (ADR-218).
 //! `MODEL_CALL` is fulfilled through the provider runtime the supervisor
 //! already owns, `PROPOSAL` is authorized by the policy engine and executed by
 //! the [`ToolBroker`], and a `CAPABILITY_QUERY` is answered from the tool
@@ -38,13 +40,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tools::{ToolBroker, ToolError, default_snapshot_root};
 
-/// The most worker messages one command serves before it closes the worker.
-pub const MAX_STEPS: usize = 8;
-
-/// The wall-clock bound of one agent cycle.
-pub const CYCLE_DEADLINE: Duration = Duration::from_secs(30);
-
 /// The time allowed for the worker to present `HELLO`.
+///
+/// This is a process-liveness bound, not an execution budget: a worker that
+/// never handshakes is a dead process, and ADR-218 forbids stopping valid work
+/// for consumption rather than liveness.
 pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
 
 /// How long the loop sleeps between empty receives.
@@ -237,7 +237,13 @@ pub async fn execute(
         cancel: cancel.clone(),
     };
 
-    let mut runtime = WorkerRuntime::new(WorkerHostTransport::new());
+    // The worker pipe carries the two-ACE DACL of TA §57.11: the user plus the
+    // per-lease AppContainer SID derived from the lease this attempt holds.
+    let container_sid =
+        nirman_supervisor::win32_pipe::derive_worker_container_sid(&intent.lease_id);
+    let mut runtime = WorkerRuntime::new(
+        WorkerHostTransport::new().with_worker_container_sid(Some(container_sid)),
+    );
     launch_worker(ledger, &project, task_id, &mut runtime, &intent, now_ms())?;
 
     // Handshake and cycle share one error path, so a worker that never
@@ -599,7 +605,14 @@ impl Cycle<'_> {
         Ok(())
     }
 
-    /// Deliver `CYCLE_INPUT` and serve the bounded message loop.
+    /// Deliver `CYCLE_INPUT` and serve the agent message loop.
+    ///
+    /// The loop runs while the worker is alive, the user has not cancelled, and
+    /// the worker has not gone stale: process-liveness conditions only. ADR-218
+    /// and BS §72 forbid stopping valid work for token, provider-request,
+    /// elapsed-duration, or step-count consumption, so there is no step cap and
+    /// no wall-clock cycle deadline; the `step` field is a monotonic sequence
+    /// number for records, never a limit.
     async fn run(
         &self,
         runtime: &mut WorkerRuntime<WorkerHostTransport>,
@@ -629,15 +642,10 @@ impl Cycle<'_> {
         })];
         self.record("agent.step", steps[0].clone())?;
 
-        let deadline = Instant::now() + CYCLE_DEADLINE;
         let mut stop_reason: Option<String> = None;
         let mut requeue: Option<WorkerRequeue> = None;
         let mut step = 1usize;
-        while step <= MAX_STEPS
-            && Instant::now() < deadline
-            && !runtime.is_ended()
-            && !self.cancel.is_cancelled()
-        {
+        while !runtime.is_ended() && !self.cancel.is_cancelled() {
             let received = match runtime.receive(now_ms()) {
                 Ok(message) => message,
                 Err(error) => {
@@ -776,10 +784,8 @@ impl Cycle<'_> {
         let stop_reason = stop_reason.unwrap_or_else(|| {
             if self.cancel.is_cancelled() {
                 "CANCELLED".to_owned()
-            } else if step > MAX_STEPS {
-                "STEP_LIMIT".to_owned()
             } else {
-                "CYCLE_DEADLINE".to_owned()
+                "WORKER_ENDED".to_owned()
             }
         });
         Ok(CycleOutcome {

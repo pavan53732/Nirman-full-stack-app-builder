@@ -101,6 +101,27 @@ struct TokenUser {
     user: SidAndAttributes,
 }
 
+/// `THREADENTRY32`, the thread-list entry `Thread32First`/`Thread32Next` fill.
+#[repr(C)]
+struct ThreadEntry32 {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_thread_id: u32,
+    th32_owner_process_id: u32,
+    tp_base_pri: i32,
+    tp_delta_pri: i32,
+    flags: u32,
+}
+
+/// `CREATE_SUSPENDED`: start the child with its initial thread suspended so it
+/// can be assigned to its [`SandboxJob`] before it executes.
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// `TH32CS_SNAPTHREAD`: snapshot every thread of the system.
+const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+/// `THREAD_SUSPEND_RESUME`: the access `ResumeThread` needs.
+const THREAD_SUSPEND_RESUME: u32 = 0x0000_0002;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
@@ -178,6 +199,105 @@ unsafe extern "system" {
         bytes_written: *mut u32,
         overlapped: *mut c_void,
     ) -> Bool;
+    fn ResumeThread(thread: Handle) -> u32;
+    fn OpenThread(access: u32, inherit: Bool, thread_id: u32) -> Handle;
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+    fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
+    fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
+}
+
+/// Resume the initial thread of a process started with [`CREATE_SUSPENDED`].
+///
+/// The child is started suspended, assigned to its [`SandboxJob`], and only
+/// then resumed, so no instruction runs outside the job. The caller must not
+/// resume a process that is not its own suspended child.
+///
+/// # Errors
+///
+/// Returns the OS error when the thread snapshot, thread open, or resume fails,
+/// and `NotFound` when the process has no thread to resume.
+pub fn resume_suspended_process(process_id: u32) -> io::Result<()> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut entry = ThreadEntry32 {
+        dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+        cnt_usage: 0,
+        th32_thread_id: 0,
+        th32_owner_process_id: 0,
+        tp_base_pri: 0,
+        tp_delta_pri: 0,
+        flags: 0,
+    };
+    let mut outcome = Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "the suspended process has no thread to resume",
+    ));
+    let mut more = unsafe { Thread32First(snapshot, &raw mut entry) };
+    while more != 0 {
+        if entry.th32_owner_process_id == process_id {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+            if !thread.is_null() {
+                let previous = unsafe { ResumeThread(thread) };
+                let error = if previous == u32::MAX {
+                    Some(io::Error::last_os_error())
+                } else {
+                    None
+                };
+                unsafe {
+                    CloseHandle(thread);
+                }
+                outcome = match error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+                break;
+            }
+        }
+        more = unsafe { Thread32Next(snapshot, &raw mut entry) };
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    outcome
+}
+
+/// Derive the deterministic per-lease AppContainer SID for a worker (TA §57.11).
+///
+/// Every worker of one lease shares one container SID and two leases never
+/// share one; the SID is the `S-1-15-2-<component>` form the two-ACE pipe DACL
+/// names as its second access-allowed entry.
+#[must_use]
+pub fn derive_worker_container_sid(lease_id: &str) -> String {
+    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in b"nirman-worker-appcontainer:"
+        .iter()
+        .chain(lease_id.as_bytes())
+    {
+        state ^= u64::from(*byte);
+        state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut components = [0u32; 8];
+    for slot in &mut components {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        *slot = (z % 3_000_000_000) as u32 + 1;
+    }
+    format!(
+        "S-1-15-2-{}-{}-{}-{}-{}-{}-{}-{}",
+        components[0],
+        components[1],
+        components[2],
+        components[3],
+        components[4],
+        components[5],
+        components[6],
+        components[7]
+    )
 }
 
 #[link(name = "advapi32")]
@@ -979,6 +1099,19 @@ mod tests {
         pty.close_and_wait();
         assert!(collected.contains("NIRMAN_CONPTY_OK"), "got: {collected:?}");
     }
+
+    #[test]
+    fn worker_container_sids_are_stable_per_lease_and_valid_for_the_worker_dacl() {
+        let first = derive_worker_container_sid("lease-1");
+        assert_eq!(first, derive_worker_container_sid("lease-1"));
+        assert_ne!(first, derive_worker_container_sid("lease-2"));
+        assert!(first.starts_with("S-1-15-2-"), "{first}");
+        assert!(validate_container_sid(&first).is_ok(), "{first}");
+        assert!(
+            worker_sddl("S-1-5-21-1-2-3-1001", &first).is_ok(),
+            "the derived SID is admitted as the second ACE of the worker DACL"
+        );
+    }
 }
 
 // --- Windows Job Object & ConPTY (TA §57.7, BS §26.5) ---------------------
@@ -1363,7 +1496,7 @@ impl ConPtySession {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
                 std::ptr::null(),
                 cwd_wide.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
                 &raw const si,
@@ -1382,12 +1515,26 @@ impl ConPtySession {
             }
             return Err(err);
         }
+
+        // The child starts suspended, so it cannot run a single instruction
+        // before it is assigned to its SandboxJob; only then is its initial
+        // thread resumed.
+        let job = SandboxJob::create(profile)?;
+        let assigned = job.assign_pid(pi.process_id);
+        let resumed = assigned
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+            .and_then(|()| {
+                if unsafe { ResumeThread(pi.thread) } == u32::MAX {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
         unsafe {
             CloseHandle(pi.thread);
         }
-
-        let job = SandboxJob::create(profile)?;
-        if let Err(err) = job.assign_pid(pi.process_id) {
+        if let Err(err) = resumed {
             unsafe {
                 ClosePseudoConsole(hpc);
                 CloseHandle(in_write);

@@ -351,6 +351,10 @@ struct HostState {
     frames: Option<tokio::sync::mpsc::Receiver<Result<WorkerMessage, String>>>,
     reader: Option<tokio::task::JoinHandle<()>>,
     child: Option<Child>,
+    /// The job every worker process and descendant runs inside (TA §57.11).
+    /// Dropping it closes the last handle, and the job's kill-on-close limit
+    /// terminates any remaining process of the attempt.
+    job: Option<win32_pipe::SandboxJob>,
 }
 
 impl HostState {
@@ -371,16 +375,48 @@ impl HostState {
         // (TA §3.5, ADR-222), so a remote client is refused by the same call.
         let server = win32_pipe::create_worker_pipe(pipe_path, container_sid, true)
             .map_err(|error| format!("cannot create {pipe_path}: {error}"))?;
+        // The worker holds no provider credential or unrelated environment
+        // (ADR-222): its environment is cleared to the three variables the
+        // Windows loader and temp directories require, never inherited.
         let mut child = Command::new(executable)
+            .env_clear()
+            .env(
+                "SYSTEMROOT",
+                std::env::var_os("SYSTEMROOT").unwrap_or_default(),
+            )
+            .env("TEMP", std::env::var_os("TEMP").unwrap_or_default())
+            .env("TMP", std::env::var_os("TMP").unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | win32_pipe::CREATE_SUSPENDED)
             .spawn()
             .map_err(|error| format!("cannot start {}: {error}", executable.display()))?;
+        // The child starts suspended, is assigned to its own SandboxJob, and
+        // only then resumed: it cannot run an instruction outside the job.
+        let job = match win32_pipe::SandboxJob::create(
+            nirman_policy::SandboxProfile::RestrictedProcess,
+        ) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot create the worker sandbox job: {error}"));
+            }
+        };
+        if let Err(error) = job
+            .assign_pid(child.id())
+            .and_then(|()| win32_pipe::resume_suspended_process(child.id()))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("cannot contain the worker process: {error}"));
+        }
+        self.job = Some(job);
         let Some(mut stdin) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
+            self.job = None;
             return Err("the worker process has no standard input".to_owned());
         };
         let delivered = stdin
@@ -391,6 +427,7 @@ impl HostState {
         if let Err(error) = delivered {
             let _ = child.kill();
             let _ = child.wait();
+            self.job = None;
             return Err(format!("cannot deliver the launch token: {error}"));
         }
         let process_id = child.id();
@@ -478,7 +515,9 @@ impl HostState {
         self.server = None;
         let mut child = self.child.take()?;
         let _ = child.kill();
-        child.wait().ok().and_then(|status| status.code())
+        let code = child.wait().ok().and_then(|status| status.code());
+        self.job = None;
+        code
     }
 }
 

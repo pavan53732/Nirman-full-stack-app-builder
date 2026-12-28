@@ -602,44 +602,289 @@ struct ManifestFacts {
     cleartext_policy: String,
 }
 
-/// Bind the manifest facts a text manifest declares into `record`.
+/// `RES_STRING_POOL_TYPE`: the shared string pool chunk of binary XML.
+const RES_STRING_POOL_TYPE: u16 = 0x0001;
+/// `RES_XML_TYPE`: the root chunk of an Android binary XML document.
+const RES_XML_TYPE: u16 = 0x0003;
+/// `RES_XML_START_ELEMENT_TYPE`: a start-element chunk carrying attributes.
+const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
+/// The android namespace URI that qualifies `android:*` manifest attributes.
+const ANDROID_NAMESPACE: &str = "http://schemas.android.com/apk/res/android";
+/// Size of one `ResXMLTree_attribute` when the chunk's own size is zero.
+const AXML_ATTRIBUTE_SIZE_FALLBACK: usize = 20;
+/// `TYPE_STRING`: the attribute value is an index into the string pool.
+const TYPE_STRING: u8 = 0x03;
+/// `TYPE_INT_DEC` / `TYPE_INT_HEX`: a 32-bit integer.
+const TYPE_INT_DEC: u8 = 0x10;
+const TYPE_INT_HEX: u8 = 0x11;
+/// `TYPE_INT_BOOLEAN`: zero is false, non-zero is true.
+const TYPE_INT_BOOLEAN: u8 = 0x12;
+
+fn le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Decode the `ResStringPool_header` chunk at `offset`.
 ///
-/// A binary Android manifest (AXML) is not decoded here; its identity fields
-/// stay empty rather than being guessed.
-fn parse_manifest(bytes: &[u8], record: &mut AndroidArtifactInspectionRecord) {
-    if bytes.starts_with(&[0x03, 0x00, 0x08, 0x00]) {
-        return;
+/// UTF-8 pools (flag `0x100`) prefix each string with a UTF-16 length and a
+/// UTF-8 byte length; UTF-16 pools with a UTF-16 length. Each length prefix is
+/// one code unit, or two when the high bit marks a 15-bit-plus-16-bit value.
+fn parse_string_pool(bytes: &[u8], offset: usize) -> Option<Vec<String>> {
+    let chunk_size = usize::try_from(le_u32(bytes, offset + 4)?).ok()?;
+    let chunk_end = offset.checked_add(chunk_size)?;
+    if chunk_size < 28 || chunk_end > bytes.len() {
+        return None;
     }
-    let text = String::from_utf8_lossy(bytes);
-    let facts = ManifestFacts {
-        package_name: attribute(&text, "package").unwrap_or_default(),
-        version_code: attribute(&text, "android:versionCode").and_then(|value| value.parse().ok()),
-        version_name: attribute(&text, "android:versionName").unwrap_or_default(),
-        min_sdk: attribute(&text, "android:minSdkVersion").and_then(|value| value.parse().ok()),
-        target_sdk: attribute(&text, "android:targetSdkVersion")
-            .and_then(|value| value.parse().ok()),
-        permissions: elements(&text, "uses-permission")
-            .filter_map(|element| attribute(element, "android:name"))
+    let string_count = usize::try_from(le_u32(bytes, offset + 8)?).ok()?;
+    let flags = le_u32(bytes, offset + 16)?;
+    let strings_start = usize::try_from(le_u32(bytes, offset + 20)?).ok()?;
+    let utf8 = flags & 0x100 != 0;
+    let offsets_start = offset + 28;
+    let data_start = offset.checked_add(strings_start)?;
+    if data_start > chunk_end {
+        return None;
+    }
+    let mut strings = Vec::with_capacity(string_count.min(4096));
+    for index in 0..string_count {
+        let entry = usize::try_from(le_u32(bytes, offsets_start + index.checked_mul(4)?)?).ok()?;
+        let mut cursor = data_start.checked_add(entry)?;
+        if cursor >= chunk_end {
+            return None;
+        }
+        if utf8 {
+            let first = *bytes.get(cursor)?;
+            cursor += 1;
+            if first & 0x80 != 0 {
+                cursor += 1;
+            }
+            let byte_len_first = *bytes.get(cursor)?;
+            cursor += 1;
+            let byte_len = if byte_len_first & 0x80 != 0 {
+                let second = *bytes.get(cursor)?;
+                cursor += 1;
+                (usize::from(byte_len_first & 0x7f) << 8) | usize::from(second)
+            } else {
+                usize::from(byte_len_first)
+            };
+            let string_end = cursor.checked_add(byte_len)?;
+            if string_end > chunk_end {
+                return None;
+            }
+            strings.push(String::from_utf8_lossy(bytes.get(cursor..string_end)?).into_owned());
+        } else {
+            let first = le_u16(bytes, cursor)?;
+            cursor += 2;
+            let unit_len = if first & 0x8000 != 0 {
+                let second = le_u16(bytes, cursor)?;
+                cursor += 2;
+                (usize::from(first & 0x7fff) << 16) | usize::from(second)
+            } else {
+                usize::from(first)
+            };
+            let byte_len = unit_len.checked_mul(2)?;
+            let string_end = cursor.checked_add(byte_len)?;
+            if string_end > chunk_end {
+                return None;
+            }
+            let units: Vec<u16> = bytes
+                .get(cursor..string_end)?
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            strings.push(String::from_utf16_lossy(&units));
+        }
+    }
+    Some(strings)
+}
+
+/// Read the attributes of one start-element chunk and fold its manifest facts
+/// into `facts`.
+fn parse_start_element(
+    bytes: &[u8],
+    offset: usize,
+    header_size: usize,
+    strings: &[String],
+    facts: &mut ManifestFacts,
+    saw_manifest: &mut bool,
+) -> Option<()> {
+    let ext = offset.checked_add(header_size)?;
+    let name_index = usize::try_from(le_u32(bytes, ext + 4)?).ok()?;
+    let attribute_start = usize::from(le_u16(bytes, ext + 8)?);
+    let attribute_size = usize::from(le_u16(bytes, ext + 10)?).max(AXML_ATTRIBUTE_SIZE_FALLBACK);
+    let attribute_count = usize::from(le_u16(bytes, ext + 12)?);
+    let element = strings.get(name_index)?.as_str();
+
+    let lookup =
+        |index: u32| -> Option<String> { strings.get(usize::try_from(index).ok()?).cloned() };
+    let mut cursor = ext.checked_add(attribute_start)?;
+    let mut attributes: Vec<(String, String, String)> = Vec::new();
+    for _ in 0..attribute_count {
+        let namespace_index = le_u32(bytes, cursor)?;
+        let attribute_name_index = le_u32(bytes, cursor + 4)?;
+        let raw_value = le_u32(bytes, cursor + 8)?;
+        let data_type = *bytes.get(cursor + 15)?;
+        let data = le_u32(bytes, cursor + 16)?;
+        let namespace = lookup(namespace_index).unwrap_or_default();
+        let attribute_name = lookup(attribute_name_index).unwrap_or_default();
+        let value = match data_type {
+            TYPE_STRING => lookup(data).or_else(|| {
+                if raw_value == u32::MAX {
+                    None
+                } else {
+                    lookup(raw_value)
+                }
+            }),
+            TYPE_INT_DEC | TYPE_INT_HEX => Some(data.to_string()),
+            TYPE_INT_BOOLEAN => Some(if data != 0 { "true" } else { "false" }.to_owned()),
+            _ => None,
+        };
+        if !attribute_name.is_empty() {
+            if let Some(value) = value {
+                attributes.push((namespace, attribute_name, value));
+            }
+        }
+        cursor = cursor.checked_add(attribute_size)?;
+    }
+
+    let plain = |name: &str| -> Option<&str> {
+        attributes
+            .iter()
+            .find(|(namespace, attribute, _)| namespace.is_empty() && attribute == name)
+            .map(|(_, _, value)| value.as_str())
+    };
+    let android = |name: &str| -> Option<&str> {
+        attributes
+            .iter()
+            .find(|(namespace, attribute, _)| namespace == ANDROID_NAMESPACE && attribute == name)
+            .map(|(_, _, value)| value.as_str())
+    };
+    match element {
+        "manifest" => {
+            *saw_manifest = true;
+            facts.package_name = plain("package").unwrap_or_default().to_owned();
+            facts.version_code = android("versionCode").and_then(|value| value.parse().ok());
+            facts.version_name = android("versionName").unwrap_or_default().to_owned();
+            facts.debuggable = android("debuggable").map(|value| value == "true");
+            facts.backup_policy = android("allowBackup").unwrap_or_default().to_owned();
+            facts.cleartext_policy = android("usesCleartextTraffic")
+                .unwrap_or_default()
+                .to_owned();
+        }
+        "uses-sdk" => {
+            facts.min_sdk = android("minSdkVersion").and_then(|value| value.parse().ok());
+            facts.target_sdk = android("targetSdkVersion").and_then(|value| value.parse().ok());
+        }
+        "uses-permission" => {
+            if let Some(permission) = android("name") {
+                facts.permissions.push(permission.to_owned());
+            }
+        }
+        tag @ ("activity" | "activity-alias" | "service" | "receiver" | "provider") => {
+            if android("exported") == Some("true") {
+                if let Some(component) = android("name") {
+                    facts.exported_components.push(format!("{tag}:{component}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// Decode an Android binary XML manifest (AXML) into manifest facts.
+///
+/// Returns `None` for bytes that are not a well-formed AXML document with a
+/// `<manifest>` element, so a malformed manifest never yields guessed facts.
+fn parse_binary_manifest(bytes: &[u8]) -> Option<ManifestFacts> {
+    if le_u16(bytes, 0)? != RES_XML_TYPE {
+        return None;
+    }
+    let header_size = usize::from(le_u16(bytes, 2)?);
+    let total = usize::try_from(le_u32(bytes, 4)?).ok()?;
+    if header_size < 8 || total > bytes.len() {
+        return None;
+    }
+    let mut strings: Vec<String> = Vec::new();
+    let mut facts = ManifestFacts::default();
+    let mut saw_manifest = false;
+    let mut offset = header_size;
+    while offset + 8 <= total {
+        let chunk_type = le_u16(bytes, offset)?;
+        let chunk_header = usize::from(le_u16(bytes, offset + 2)?);
+        let chunk_size = usize::try_from(le_u32(bytes, offset + 4)?).ok()?;
+        if chunk_size < 8 || offset.checked_add(chunk_size)? > total {
+            return None;
+        }
+        if chunk_type == RES_STRING_POOL_TYPE {
+            strings = parse_string_pool(bytes, offset)?;
+        } else if chunk_type == RES_XML_START_ELEMENT_TYPE {
+            parse_start_element(
+                bytes,
+                offset,
+                chunk_header,
+                &strings,
+                &mut facts,
+                &mut saw_manifest,
+            );
+        }
+        offset = offset.checked_add(chunk_size)?;
+    }
+    saw_manifest.then_some(facts)
+}
+
+/// Bind the manifest facts declared by a text or binary (AXML) manifest into
+/// `record`.
+///
+/// A text manifest is read with the tag/attribute scanner; an AXML manifest is
+/// decoded by [`parse_binary_manifest`]. Bytes of neither form leave the fields
+/// empty rather than being guessed.
+fn parse_manifest(bytes: &[u8], record: &mut AndroidArtifactInspectionRecord) {
+    let facts = if bytes.starts_with(&[0x03, 0x00, 0x08, 0x00]) {
+        match parse_binary_manifest(bytes) {
+            Some(facts) => facts,
+            None => return,
+        }
+    } else {
+        let text = String::from_utf8_lossy(bytes);
+        ManifestFacts {
+            package_name: attribute(&text, "package").unwrap_or_default(),
+            version_code: attribute(&text, "android:versionCode")
+                .and_then(|value| value.parse().ok()),
+            version_name: attribute(&text, "android:versionName").unwrap_or_default(),
+            min_sdk: attribute(&text, "android:minSdkVersion").and_then(|value| value.parse().ok()),
+            target_sdk: attribute(&text, "android:targetSdkVersion")
+                .and_then(|value| value.parse().ok()),
+            permissions: elements(&text, "uses-permission")
+                .filter_map(|element| attribute(element, "android:name"))
+                .collect(),
+            exported_components: [
+                "activity",
+                "activity-alias",
+                "service",
+                "receiver",
+                "provider",
+            ]
+            .into_iter()
+            .flat_map(|tag| {
+                elements(&text, tag)
+                    .filter(|element| {
+                        attribute(element, "android:exported").as_deref() == Some("true")
+                    })
+                    .filter_map(move |element| {
+                        attribute(element, "android:name").map(|name| format!("{tag}:{name}"))
+                    })
+            })
             .collect(),
-        exported_components: [
-            "activity",
-            "activity-alias",
-            "service",
-            "receiver",
-            "provider",
-        ]
-        .into_iter()
-        .flat_map(|tag| {
-            elements(&text, tag)
-                .filter(|element| attribute(element, "android:exported").as_deref() == Some("true"))
-                .filter_map(move |element| {
-                    attribute(element, "android:name").map(|name| format!("{tag}:{name}"))
-                })
-        })
-        .collect(),
-        debuggable: attribute(&text, "android:debuggable").map(|value| value == "true"),
-        backup_policy: attribute(&text, "android:allowBackup").unwrap_or_default(),
-        cleartext_policy: attribute(&text, "android:usesCleartextTraffic").unwrap_or_default(),
+            debuggable: attribute(&text, "android:debuggable").map(|value| value == "true"),
+            backup_policy: attribute(&text, "android:allowBackup").unwrap_or_default(),
+            cleartext_policy: attribute(&text, "android:usesCleartextTraffic").unwrap_or_default(),
+        }
     };
 
     record.package_name = facts.package_name;
@@ -929,5 +1174,266 @@ mod tests {
         assert_eq!(InspectionResult::parse("pass"), None);
         assert!(InspectionResult::Pass.is_admissible());
         assert!(!InspectionResult::Fail.is_admissible());
+    }
+
+    /// A UTF-8 `ResStringPool_header` chunk for `strings`.
+    fn axml_string_pool(strings: &[&str]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for string in strings {
+            offsets.push(u32::try_from(data.len()).unwrap_or(0));
+            let bytes = string.as_bytes();
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            if len < 0x80 {
+                data.push(u8::try_from(len).unwrap_or(0));
+            } else {
+                data.push(0x80 | u8::try_from(len >> 8).unwrap_or(0));
+                data.push(u8::try_from(len & 0xff).unwrap_or(0));
+            }
+            if len < 0x80 {
+                data.push(u8::try_from(len).unwrap_or(0));
+            } else {
+                data.push(0x80 | u8::try_from(len >> 8).unwrap_or(0));
+                data.push(u8::try_from(len & 0xff).unwrap_or(0));
+            }
+            data.extend_from_slice(bytes);
+            data.push(0);
+        }
+        let header_size = 28u16;
+        let strings_start = 28 + offsets.len() * 4;
+        let chunk_size = strings_start + data.len();
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&super::RES_STRING_POOL_TYPE.to_le_bytes());
+        chunk.extend_from_slice(&header_size.to_le_bytes());
+        chunk.extend_from_slice(&u32::try_from(chunk_size).unwrap_or(0).to_le_bytes());
+        chunk.extend_from_slice(&u32::try_from(strings.len()).unwrap_or(0).to_le_bytes());
+        chunk.extend_from_slice(&0u32.to_le_bytes());
+        chunk.extend_from_slice(&0x100u32.to_le_bytes());
+        chunk.extend_from_slice(&u32::try_from(strings_start).unwrap_or(0).to_le_bytes());
+        chunk.extend_from_slice(&0u32.to_le_bytes());
+        for offset in offsets {
+            chunk.extend_from_slice(&offset.to_le_bytes());
+        }
+        chunk.extend_from_slice(&data);
+        chunk
+    }
+
+    /// A `RES_XML_START_ELEMENT_TYPE` chunk; each attribute is
+    /// `(namespace, name, data_type, data)`.
+    fn axml_start_element(
+        strings: &[&str],
+        element: &str,
+        attributes: &[(&str, &str, u8, u32)],
+    ) -> Vec<u8> {
+        let index_of = |needle: &str| -> u32 {
+            u32::try_from(
+                strings
+                    .iter()
+                    .position(|entry| *entry == needle)
+                    .expect("pool entry"),
+            )
+            .unwrap_or(0)
+        };
+        let header_size = 16u16;
+        let attribute_start = 20u16;
+        let attribute_size = 20u16;
+        let chunk_size = 16 + 20 + attributes.len() * 20;
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&super::RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+        chunk.extend_from_slice(&header_size.to_le_bytes());
+        chunk.extend_from_slice(&u32::try_from(chunk_size).unwrap_or(0).to_le_bytes());
+        chunk.extend_from_slice(&1u32.to_le_bytes());
+        chunk.extend_from_slice(&u32::MAX.to_le_bytes());
+        chunk.extend_from_slice(&u32::MAX.to_le_bytes());
+        chunk.extend_from_slice(&index_of(element).to_le_bytes());
+        chunk.extend_from_slice(&attribute_start.to_le_bytes());
+        chunk.extend_from_slice(&attribute_size.to_le_bytes());
+        chunk.extend_from_slice(&u16::try_from(attributes.len()).unwrap_or(0).to_le_bytes());
+        chunk.extend_from_slice(&0u16.to_le_bytes());
+        chunk.extend_from_slice(&0u16.to_le_bytes());
+        chunk.extend_from_slice(&0u16.to_le_bytes());
+        for (namespace, name, data_type, data) in attributes {
+            let namespace_index = if namespace.is_empty() {
+                u32::MAX
+            } else {
+                index_of(namespace)
+            };
+            chunk.extend_from_slice(&namespace_index.to_le_bytes());
+            chunk.extend_from_slice(&index_of(name).to_le_bytes());
+            chunk.extend_from_slice(&u32::MAX.to_le_bytes());
+            chunk.extend_from_slice(&8u16.to_le_bytes());
+            chunk.push(0);
+            chunk.push(*data_type);
+            chunk.extend_from_slice(&data.to_le_bytes());
+        }
+        chunk
+    }
+
+    fn axml_document(body: &[u8]) -> Vec<u8> {
+        let mut document = Vec::new();
+        document.extend_from_slice(&super::RES_XML_TYPE.to_le_bytes());
+        document.extend_from_slice(&8u16.to_le_bytes());
+        document.extend_from_slice(&u32::try_from(8 + body.len()).unwrap_or(0).to_le_bytes());
+        document.extend_from_slice(body);
+        document
+    }
+
+    fn axml_manifest() -> Vec<u8> {
+        const ANDROID: &str = super::ANDROID_NAMESPACE;
+        const VENDOR: &str = "https://example.invalid/vendor";
+        let strings = [
+            "",
+            "manifest",
+            "package",
+            "com.example.binary",
+            "versionCode",
+            "versionName",
+            "debuggable",
+            "allowBackup",
+            "usesCleartextTraffic",
+            "uses-sdk",
+            "minSdkVersion",
+            "targetSdkVersion",
+            "uses-permission",
+            "name",
+            "android.permission.INTERNET",
+            "activity",
+            "activity-alias",
+            "exported",
+            "MainActivity",
+            "Alias",
+            "1.2.3",
+            ANDROID,
+            VENDOR,
+        ];
+        let index_of = |needle: &str| -> u32 {
+            u32::try_from(
+                strings
+                    .iter()
+                    .position(|entry| *entry == needle)
+                    .expect("pool entry"),
+            )
+            .unwrap_or(0)
+        };
+        let mut body = axml_string_pool(&strings);
+        body.extend(axml_start_element(
+            &strings,
+            "manifest",
+            &[
+                ("", "package", 0x03, index_of("com.example.binary")),
+                (ANDROID, "versionCode", 0x10, 7),
+                (ANDROID, "versionName", 0x03, index_of("1.2.3")),
+                (ANDROID, "debuggable", 0x12, 0),
+                (VENDOR, "debuggable", 0x12, 1),
+                (ANDROID, "allowBackup", 0x12, 0),
+                (ANDROID, "usesCleartextTraffic", 0x12, 0),
+            ],
+        ));
+        body.extend(axml_start_element(
+            &strings,
+            "uses-sdk",
+            &[
+                (ANDROID, "minSdkVersion", 0x10, 26),
+                (ANDROID, "targetSdkVersion", 0x10, 35),
+            ],
+        ));
+        body.extend(axml_start_element(
+            &strings,
+            "uses-permission",
+            &[(
+                ANDROID,
+                "name",
+                0x03,
+                index_of("android.permission.INTERNET"),
+            )],
+        ));
+        body.extend(axml_start_element(
+            &strings,
+            "activity",
+            &[
+                (ANDROID, "name", 0x03, index_of("MainActivity")),
+                (ANDROID, "exported", 0x12, 1),
+            ],
+        ));
+        body.extend(axml_start_element(
+            &strings,
+            "activity-alias",
+            &[
+                (ANDROID, "name", 0x03, index_of("Alias")),
+                (ANDROID, "exported", 0x12, 0),
+            ],
+        ));
+        axml_document(&body)
+    }
+
+    #[test]
+    fn parses_binary_axml_manifest_identity_and_security_flags() {
+        let bytes = axml_manifest();
+        assert!(bytes.starts_with(&[0x03, 0x00, 0x08, 0x00]));
+        let mut record = record();
+        parse_manifest(&bytes, &mut record);
+        assert_eq!(record.package_name, "com.example.binary");
+        assert_eq!(record.version_code, Some(7));
+        assert_eq!(record.version_name, "1.2.3");
+        assert_eq!(record.min_sdk, Some(26));
+        assert_eq!(record.target_sdk, Some(35));
+        assert_eq!(
+            record.permission_inventory,
+            vec!["android.permission.INTERNET".to_owned()]
+        );
+        assert_eq!(
+            record.exported_component_inventory,
+            vec!["activity:MainActivity".to_owned()]
+        );
+        // The vendor-namespaced debuggable decoy must not override android:debuggable=false.
+        assert_eq!(record.debuggable, Some(false));
+        assert_eq!(record.backup_policy, "false");
+        assert_eq!(record.cleartext_policy, "false");
+    }
+
+    #[test]
+    fn a_debuggable_binary_manifest_reports_its_flag() {
+        const ANDROID: &str = super::ANDROID_NAMESPACE;
+        let strings = [
+            "",
+            "manifest",
+            "package",
+            "com.example.debug",
+            "debuggable",
+            ANDROID,
+        ];
+        let index_of = |needle: &str| -> u32 {
+            u32::try_from(
+                strings
+                    .iter()
+                    .position(|entry| *entry == needle)
+                    .expect("pool entry"),
+            )
+            .unwrap_or(0)
+        };
+        let mut body = axml_string_pool(&strings);
+        body.extend(axml_start_element(
+            &strings,
+            "manifest",
+            &[
+                ("", "package", 0x03, index_of("com.example.debug")),
+                (ANDROID, "debuggable", 0x12, 1),
+            ],
+        ));
+        let mut record = record();
+        parse_manifest(&axml_document(&body), &mut record);
+        assert_eq!(record.debuggable, Some(true));
+        assert_eq!(record.package_name, "com.example.debug");
+    }
+
+    #[test]
+    fn a_truncated_binary_manifest_is_not_guessed() {
+        let bytes = axml_manifest();
+        let mut record = record();
+        parse_manifest(&bytes[..bytes.len() / 3], &mut record);
+        assert_eq!(record.package_name, "");
+        assert_eq!(record.version_code, None);
+        assert!(record.permission_inventory.is_empty());
+        assert_eq!(record.debuggable, None);
     }
 }

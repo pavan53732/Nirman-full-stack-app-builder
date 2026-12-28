@@ -294,27 +294,45 @@ internal sealed class EventProjectionComposer
 
     private void ReadValidationResult(SupervisorEventRecord record)
     {
+        var validationResultId = ReadString(record.Payload, "validationResultId");
         var classification = ReadString(record.Payload, "classification") ?? "UNRESOLVED";
+        var outcome = ReadString(record.Payload, "outcome");
         var program = ReadString(record.Payload, "program") ?? "a command";
         var exitCode = ReadUnsigned(record.Payload, "exitCode");
         var timedOut = record.Payload.TryGetProperty("timedOut", out var timed)
             && timed.ValueKind == JsonValueKind.True;
+        var status = outcome is { Length: > 0 }
+            ? $"{classification} ({outcome})"
+            : classification;
         var detail = timedOut
-            ? $"{program} timed out"
+            ? $"{program} timed out: {status}"
             : exitCode is { } code
-                ? $"{program}: {classification} (exit {code})"
-                : $"{program}: {classification}";
+                ? $"{program}: {status} (exit {code})"
+                : $"{program}: {status}";
+        var dependencies = ReadStringList(record.Payload, "evidenceIds");
+        if (dependencies.Count == 0
+            && ReadString(record.Payload, "evidenceId") is { Length: > 0 } evidenceId)
+        {
+            dependencies.Add(evidenceId);
+        }
+
+        var freshness = ReadString(record.Payload, "freshness");
+        var effectiveFreshness = freshness is "FRESH" or "STALE" or "INVALIDATED"
+            ? freshness
+            : "UNRESOLVED";
         _evidence[EvidenceChainStage.ValidationResult] = new EvidenceStepFacts(
             EvidenceChainStage.ValidationResult,
-            FormattableString.Invariant($"validation.completed:{record.Sequence}"),
+            validationResultId is { Length: > 0 }
+                ? validationResultId
+                : FormattableString.Invariant($"validation.completed:{record.Sequence}"),
             detail,
-            "UNRESOLVED",
-            [],
+            effectiveFreshness,
+            dependencies,
             null,
             record.Sequence,
             null);
 
-        if (!_notedValidationLink)
+        if (dependencies.Count == 0 && !_notedValidationLink)
         {
             _notedValidationLink = true;
             Note(
