@@ -70,6 +70,15 @@ impl Supervisor {
     fn spawn(db: &PathBuf) -> (Self, String) {
         let local_app_data = db.with_extension("localappdata");
         let _ = std::fs::create_dir_all(&local_app_data);
+        // A killed supervisor or an earlier run that reused this process id
+        // can leave a stale discovery record behind. Remove it before starting
+        // so `wait_for_pipe` waits for this instance's record instead of
+        // connecting to a pipe that no live supervisor owns.
+        let _ = std::fs::remove_file(
+            local_app_data
+                .join("Nirman")
+                .join("supervisor-discovery.json"),
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_NirmanSupervisor"))
             .arg("--db")
             .arg(db)
@@ -218,8 +227,17 @@ fn temp_db(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("nirman-m3-pipe");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join(format!("{tag}-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    // A reused process id can inherit database sidecars and the discovery
+    // state from an earlier run; each test starts from a clean slate.
+    cleanup(&path);
     path
+}
+
+fn cleanup(db: &Path) {
+    let _ = std::fs::remove_file(db);
+    let _ = std::fs::remove_file(db.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db.with_extension("db-shm"));
+    let _ = std::fs::remove_dir_all(db.with_extension("localappdata"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -420,6 +438,6 @@ async fn a_provider_request_is_recorded_and_survives_a_restart() {
     assert!(!replay.to_string().contains(SECRET));
 
     supervisor.stop();
-    let _ = std::fs::remove_file(&db);
+    cleanup(&db);
     let _ = store.delete(&reference);
 }

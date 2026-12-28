@@ -25,6 +25,15 @@ impl Supervisor {
     fn spawn(db: &PathBuf) -> (Self, String) {
         let local_app_data = db.with_extension("localappdata");
         let _ = std::fs::create_dir_all(&local_app_data);
+        // A killed supervisor or an earlier run that reused this process id
+        // can leave a stale discovery record behind. Remove it before starting
+        // so `wait_for_pipe` waits for this instance's record instead of
+        // connecting to a pipe that no live supervisor owns.
+        let _ = std::fs::remove_file(
+            local_app_data
+                .join("Nirman")
+                .join("supervisor-discovery.json"),
+        );
         // The tool broker resolves a bare program name through the supervisor's
         // PATH; the Android platform-tools directory is the toolchain root the
         // real product would resolve.
@@ -110,8 +119,17 @@ fn temp_db(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("nirman-round-trip");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join(format!("{tag}-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    // A reused process id can inherit database sidecars and the discovery
+    // state from an earlier run; each test starts from a clean slate.
+    cleanup(&path);
     path
+}
+
+fn cleanup(db: &Path) {
+    let _ = std::fs::remove_file(db);
+    let _ = std::fs::remove_file(db.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db.with_extension("db-shm"));
+    let _ = std::fs::remove_dir_all(db.with_extension("localappdata"));
 }
 
 fn completed(response: &Value) -> &Value {
@@ -342,4 +360,5 @@ async fn build_install_launch_observe_on_the_managed_emulator() {
     );
 
     drop(supervisor);
+    cleanup(&db);
 }

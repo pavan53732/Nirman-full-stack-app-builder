@@ -24,6 +24,15 @@ impl Supervisor {
     fn spawn(db: &PathBuf) -> (Self, String) {
         let local_app_data = db.with_extension("localappdata");
         let _ = std::fs::create_dir_all(&local_app_data);
+        // A killed supervisor or an earlier run that reused this process id
+        // can leave a stale discovery record behind. Remove it before starting
+        // so `wait_for_pipe` waits for this instance's record instead of
+        // connecting to a pipe that no live supervisor owns.
+        let _ = std::fs::remove_file(
+            local_app_data
+                .join("Nirman")
+                .join("supervisor-discovery.json"),
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_NirmanSupervisor"))
             .arg("--db")
             .arg(db)
@@ -111,8 +120,17 @@ fn temp_db(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("nirman-m2-pipe");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join(format!("{tag}-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    // A reused process id can inherit database sidecars and the discovery
+    // state from an earlier run; each test starts from a clean slate.
+    cleanup(&path);
     path
+}
+
+fn cleanup(db: &Path) {
+    let _ = std::fs::remove_file(db);
+    let _ = std::fs::remove_file(db.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db.with_extension("db-shm"));
+    let _ = std::fs::remove_dir_all(db.with_extension("localappdata"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -222,7 +240,7 @@ async fn a_task_survives_a_supervisor_restart_and_replays_its_events() {
     );
 
     supervisor.stop();
-    let _ = std::fs::remove_file(&db);
+    cleanup(&db);
 }
 
 /// TA §57.4: the supervisor is a per-user singleton, and a second instance
@@ -280,7 +298,7 @@ async fn a_second_supervisor_exits_without_touching_the_first_ones_record() {
 
     let _ = first.kill();
     let _ = first.wait();
-    let _ = std::fs::remove_file(&db);
+    cleanup(&db);
     let _ = std::fs::remove_file(&second_db);
 }
 
@@ -311,7 +329,7 @@ async fn an_unknown_command_and_a_bad_schema_are_rejected_with_typed_errors() {
     assert_eq!(mismatch["code"], "SCHEMA_MISMATCH", "{mismatch}");
 
     supervisor.stop();
-    let _ = std::fs::remove_file(&db);
+    cleanup(&db);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -483,7 +501,7 @@ async fn a_preview_starts_against_a_managed_emulator_and_is_refused_without_one(
         "the preview start is durable: {replayed}"
     );
     supervisor.stop();
-    let _ = std::fs::remove_file(&db);
+    cleanup(&db);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -517,7 +535,7 @@ async fn a_running_task_is_rehydrated_into_recovering_after_a_restart() {
     );
 
     supervisor.stop();
-    let _ = std::fs::remove_file(&db);
+    cleanup(&db);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -591,6 +609,35 @@ async fn a_workspace_patch_is_applied_through_the_pipe_and_escapes_are_refused()
     assert_eq!(escaped["code"], "INVALID_PAYLOAD", "{escaped}");
 
     supervisor.stop();
-    let _ = std::fs::remove_file(&db);
+    cleanup(&db);
     let _ = std::fs::remove_dir_all(&workspace);
+}
+
+/// A discovery record left by an earlier killed supervisor (or a previous run
+/// that reused this process id) must not send the test to a dead pipe; the
+/// fresh supervisor's record must replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_discovery_record_from_an_earlier_run_does_not_block_the_pipe() {
+    let db = temp_db("stale");
+    let local_app_data = db.with_extension("localappdata");
+    std::fs::create_dir_all(local_app_data.join("Nirman")).expect("stale record dir");
+    std::fs::write(
+        local_app_data
+            .join("Nirman")
+            .join("supervisor-discovery.json"),
+        r#"{"pipeName":"nirman-supervisor-s1-0000000000000000"}"#,
+    )
+    .expect("stale record");
+
+    let (mut supervisor, pipe) = Supervisor::spawn(&db);
+    let opened = request(
+        &pipe,
+        envelope("project.open", "project-a", json!({}), None),
+    )
+    .await;
+    assert_eq!(opened["status"], "COMPLETED", "{opened}");
+    assert!(opened["resultRefOptional"]["tasks"].is_array(), "{opened}");
+
+    supervisor.stop();
+    cleanup(&db);
 }
