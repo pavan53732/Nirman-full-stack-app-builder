@@ -57,6 +57,30 @@ function Get-Tool {
     return $null
 }
 
+function Get-Dotnet {
+    # Existence alone is not enough: a machine can have a global `dotnet` that
+    # cannot resolve the SDK pinned by global.json while a user-local SDK
+    # install can. Probe each candidate from the repository root, the way the
+    # host gate invokes it, and keep the first one that runs. Kept aligned with
+    # tools/verify.sh (ADR-204).
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $cmd = Get-Command 'dotnet' -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates.Add($cmd.Source) }
+    if ($env:DOTNET_ROOT) {
+        $rootDotnet = Join-Path $env:DOTNET_ROOT 'dotnet.exe'
+        if (Test-Path $rootDotnet) { $candidates.Add($rootDotnet) }
+    }
+    if ($HOME) {
+        $homeDotnet = Join-Path $HOME '.dotnet\dotnet.exe'
+        if (Test-Path $homeDotnet) { $candidates.Add($homeDotnet) }
+    }
+    foreach ($candidate in $candidates) {
+        $probe = & $candidate --version 2>&1
+        if ($LASTEXITCODE -eq 0) { return $candidate }
+    }
+    return $null
+}
+
 function Get-Interpreter {
     # A resolved name is not a working interpreter. The Microsoft Store
     # execution alias makes `python3` resolve to a stub that prints an install
@@ -140,7 +164,7 @@ if (-not (Test-Path 'Cargo.toml')) {
 
 # ------------------------------------------------------------------------- host
 # WinUI 3 / Windows App SDK / .NET host. There is no web frontend (DP M0).
-$Dotnet = Get-Tool @('dotnet')
+$Dotnet = Get-Dotnet
 $Solution = $null
 # Subject first, then toolchain (same order as the rust and foundation gates).
 # The search runs whether or not dotnet is installed, so a host-less tree is
@@ -155,7 +179,7 @@ if ($found) { $Solution = $found.FullName }
 if (-not $Solution) {
     Record 'host' 'UNAVAILABLE' 'no .NET solution found; host sources not created yet'
 } elseif (-not $Dotnet) {
-    Record 'host' 'USER_REQUIRED' 'dotnet is not installed'
+    Record 'host' 'USER_REQUIRED' 'dotnet is not installed or cannot resolve the required SDK'
 } else {
     Invoke-GateSequence 'host' @(
         @{ Exe = $Dotnet; Arguments = @('build', $Solution, '--nologo') },

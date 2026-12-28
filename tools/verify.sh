@@ -140,12 +140,30 @@ done
 # host-less tree is UNAVAILABLE on every machine; otherwise the same tree would
 # report USER_REQUIRED on a machine without dotnet and UNAVAILABLE on one with
 # it. The -maxdepth 3 bound matches -Depth 3 in verify.ps1 (ADR-204 alignment).
+# Existence alone is not enough: a machine can have a global `dotnet` that
+# cannot resolve the SDK pinned by global.json while a user-local SDK install
+# can. Probe each candidate from the repository root, the way the host gate
+# invokes it, and keep the first one that runs. Kept aligned with
+# tools/verify.ps1 (ADR-204).
+DOTNET_BIN=""
+for candidate in dotnet "${DOTNET_ROOT:-}/dotnet" "${HOME:-}/.dotnet/dotnet"; do
+  case "${candidate}" in
+    dotnet) have dotnet || continue ;;
+    /dotnet|/.dotnet/dotnet) continue ;;
+    *) [ -x "${candidate}" ] || continue ;;
+  esac
+  if "${candidate}" --version >/dev/null 2>&1; then
+    DOTNET_BIN="${candidate}"
+    break
+  fi
+done
+
 if [ -z "${HOST_SOLUTION}" ]; then
   record "host" "UNAVAILABLE" "no .NET solution found; host sources not created yet"
-elif ! have dotnet; then
-  record "host" "USER_REQUIRED" "dotnet is not installed"
+elif [ -z "${DOTNET_BIN}" ]; then
+  record "host" "USER_REQUIRED" "dotnet is not installed or cannot resolve the required SDK"
 else
-  run_gate "host" bash -c "dotnet build '${HOST_SOLUTION}' --nologo && dotnet test '${HOST_SOLUTION}' --nologo"
+  run_gate "host" env DOTNET_BIN="${DOTNET_BIN}" HOST_SOLUTION="${HOST_SOLUTION}" bash -c '"${DOTNET_BIN}" build "${HOST_SOLUTION}" --nologo && "${DOTNET_BIN}" test "${HOST_SOLUTION}" --nologo'
 fi
 
 # ---------------------------------------------------------------------- fixture
