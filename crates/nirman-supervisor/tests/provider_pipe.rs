@@ -70,22 +70,21 @@ impl Supervisor {
     fn spawn(db: &PathBuf) -> (Self, String) {
         let local_app_data = db.with_extension("localappdata");
         let _ = std::fs::create_dir_all(&local_app_data);
-        // A killed supervisor or an earlier run that reused this process id
-        // can leave a stale discovery record behind. Remove it before starting
-        // so `wait_for_pipe` waits for this instance's record instead of
-        // connecting to a pipe that no live supervisor owns.
-        let _ = std::fs::remove_file(
-            local_app_data
-                .join("Nirman")
-                .join("supervisor-discovery.json"),
-        );
+        let record = local_app_data
+            .join("Nirman")
+            .join("supervisor-discovery.json");
+        // A killed supervisor or an earlier run that reused this process id can
+        // leave a stale discovery record naming a dead pipe. Keep it in place:
+        // wait_for_pipe must skip it until the freshly spawned supervisor
+        // publishes its own record, the same state a real restart starts from.
+        let previous = std::fs::read(&record).ok();
         let child = Command::new(env!("CARGO_BIN_EXE_NirmanSupervisor"))
             .arg("--db")
             .arg(db)
             .env("LOCALAPPDATA", &local_app_data)
             .spawn()
             .expect("supervisor starts");
-        let pipe = wait_for_pipe(&local_app_data);
+        let pipe = wait_for_pipe(&local_app_data, previous.as_deref());
         (Self { child }, pipe)
     }
 
@@ -102,12 +101,17 @@ impl Drop for Supervisor {
 }
 
 /// Read the pipe name from the supervisor's per-user discovery record.
-fn wait_for_pipe(local_app_data: &Path) -> String {
+///
+/// `previous` is the record bytes that were already on disk before this
+/// supervisor was launched; a pre-existing record names a pipe that may belong
+/// to a crashed instance, so only a record that replaced it is returned.
+fn wait_for_pipe(local_app_data: &Path, previous: Option<&[u8]>) -> String {
     let record = local_app_data
         .join("Nirman")
         .join("supervisor-discovery.json");
     for _ in 0..200 {
         if let Ok(body) = std::fs::read(&record)
+            && previous != Some(body.as_slice())
             && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
             && let Some(pipe) = value.get("pipeName").and_then(|value| value.as_str())
         {

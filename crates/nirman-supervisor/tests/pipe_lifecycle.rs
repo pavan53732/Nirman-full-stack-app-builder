@@ -24,22 +24,21 @@ impl Supervisor {
     fn spawn(db: &PathBuf) -> (Self, String) {
         let local_app_data = db.with_extension("localappdata");
         let _ = std::fs::create_dir_all(&local_app_data);
-        // A killed supervisor or an earlier run that reused this process id
-        // can leave a stale discovery record behind. Remove it before starting
-        // so `wait_for_pipe` waits for this instance's record instead of
-        // connecting to a pipe that no live supervisor owns.
-        let _ = std::fs::remove_file(
-            local_app_data
-                .join("Nirman")
-                .join("supervisor-discovery.json"),
-        );
+        let record = local_app_data
+            .join("Nirman")
+            .join("supervisor-discovery.json");
+        // A killed supervisor or an earlier run that reused this process id can
+        // leave a stale discovery record naming a dead pipe. Keep it in place:
+        // wait_for_pipe must skip it until the freshly spawned supervisor
+        // publishes its own record, the same state a real restart starts from.
+        let previous = std::fs::read(&record).ok();
         let child = Command::new(env!("CARGO_BIN_EXE_NirmanSupervisor"))
             .arg("--db")
             .arg(db)
             .env("LOCALAPPDATA", &local_app_data)
             .spawn()
             .expect("supervisor starts");
-        let pipe = wait_for_pipe(&local_app_data);
+        let pipe = wait_for_pipe(&local_app_data, previous.as_deref());
         (Self { child }, pipe)
     }
 
@@ -56,12 +55,17 @@ impl Drop for Supervisor {
 }
 
 /// Read the pipe name from the supervisor's per-user discovery record.
-fn wait_for_pipe(local_app_data: &Path) -> String {
+///
+/// `previous` is the record bytes that were already on disk before this
+/// supervisor was launched; a pre-existing record names a pipe that may belong
+/// to a crashed instance, so only a record that replaced it is returned.
+fn wait_for_pipe(local_app_data: &Path, previous: Option<&[u8]>) -> String {
     let record = local_app_data
         .join("Nirman")
         .join("supervisor-discovery.json");
     for _ in 0..200 {
         if let Ok(body) = std::fs::read(&record)
+            && previous != Some(body.as_slice())
             && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
             && let Some(pipe) = value.get("pipeName").and_then(|value| value.as_str())
         {
@@ -256,13 +260,14 @@ async fn a_second_supervisor_exits_without_touching_the_first_ones_record() {
         .join("Nirman")
         .join("supervisor-discovery.json");
 
+    let previous = std::fs::read(&record_path).ok();
     let mut first = Command::new(env!("CARGO_BIN_EXE_NirmanSupervisor"))
         .arg("--db")
         .arg(&db)
         .env("LOCALAPPDATA", &local_app_data)
         .spawn()
         .expect("first supervisor starts");
-    let _pipe = wait_for_pipe(&local_app_data);
+    let _pipe = wait_for_pipe(&local_app_data, previous.as_deref());
     let first_record = std::fs::read(&record_path).expect("first record");
 
     let mut second = Command::new(env!("CARGO_BIN_EXE_NirmanSupervisor"))
@@ -618,18 +623,34 @@ async fn a_workspace_patch_is_applied_through_the_pipe_and_escapes_are_refused()
 /// fresh supervisor's record must replace it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_discovery_record_from_an_earlier_run_does_not_block_the_pipe() {
+    const STALE_PIPE: &str = "nirman-supervisor-s1-0000000000000000";
     let db = temp_db("stale");
     let local_app_data = db.with_extension("localappdata");
+    let record_path = local_app_data
+        .join("Nirman")
+        .join("supervisor-discovery.json");
     std::fs::create_dir_all(local_app_data.join("Nirman")).expect("stale record dir");
     std::fs::write(
-        local_app_data
-            .join("Nirman")
-            .join("supervisor-discovery.json"),
-        r#"{"pipeName":"nirman-supervisor-s1-0000000000000000"}"#,
+        &record_path,
+        json!({
+            "pipeName": STALE_PIPE,
+            "supervisorInstanceId": "stale-instance",
+            "installationId": "stale-installation",
+            "protocolVersion": 1,
+            "writtenAt": "2026-12-22T00:00:00.000Z"
+        })
+        .to_string(),
     )
     .expect("stale record");
+    let stale_record = std::fs::read(&record_path).expect("stale record bytes");
 
     let (mut supervisor, pipe) = Supervisor::spawn(&db);
+    assert_ne!(pipe, STALE_PIPE, "the stale pipe name must not be returned");
+    let fresh_record = std::fs::read(&record_path).expect("fresh record");
+    assert_ne!(
+        fresh_record, stale_record,
+        "the fresh supervisor must replace the stale record"
+    );
     let opened = request(
         &pipe,
         envelope("project.open", "project-a", json!({}), None),
